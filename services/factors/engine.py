@@ -190,22 +190,35 @@ def rank_factors(
         for pos, (_, s, _) in enumerate(members):
             by_industry[s.industry].append(pos)
             by_sector[s.sector].append(pos)
-        groups: dict[tuple[str, str | None], list[int]] = defaultdict(list)
+        # Each stock is scored against its whole comparison group: its industry if
+        # that is big enough, else its entire sector, else the entire universe.
+        # (A fallback stock is ranked among all sector members, not only the other
+        # fallback stocks.)
+        targets: dict[tuple[str, str | None], list[int]] = defaultdict(list)
         for pos, (_, s, _) in enumerate(members):
             if s.industry is not None and len(by_industry[s.industry]) >= min_group_size:
-                groups[("industry", s.industry)].append(pos)
+                targets[("industry", s.industry)].append(pos)
             elif s.sector is not None and len(by_sector[s.sector]) >= min_group_size:
-                groups[("sector", s.sector)].append(pos)
+                targets[("sector", s.sector)].append(pos)
             else:
-                groups[("universe", None)].append(pos)
-        for (level, _), positions in groups.items():
-            vals = np.array([members[p][2] for p in positions], dtype=np.float64)
+                targets[("universe", None)].append(pos)
+        everyone = list(range(len(members)))
+        for (level, key), positions in targets.items():
+            group = (
+                by_industry[key]
+                if level == "industry"
+                else by_sector[key]
+                if level == "sector"
+                else everyone
+            )
+            vals = np.array([members[p][2] for p in group], dtype=np.float64)
             pct = percentile_ranks(vals)
             if f.direction == "lower":
                 pct = 100.0 - pct
-            for p, score in zip(positions, pct, strict=True):
+            score_of = dict(zip(group, pct, strict=True))
+            for p in positions:
                 idx = members[p][0]
-                results[idx].percentiles[f.key] = float(score)
+                results[idx].percentiles[f.key] = float(score_of[p])
                 results[idx].levels[f.key] = level
 
     return Ranked(stocks, results, [i for i, _ in passing], available, unavailable)

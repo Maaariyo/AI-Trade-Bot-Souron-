@@ -8,13 +8,33 @@
 
 | Job | Choice | Cost | Consequence |
 | --- | --- | --- | --- |
-| Prices and index candles | **Upstox**, read-only Analytics Token | Free | No daily login. The adapter is not built yet: confirm Upstox's API terms and response formats first. Kite stays as the working fallback |
+| Prices and index candles | **Upstox**, read-only Analytics Token | Free | No daily login. **Built (Dec 2026)**; Kite stays as the fallback (`PRICE_SOURCE=kite`) |
 | Corporate actions | **Upstox** corporate-actions API, keyed by ISIN | Free | Same adapter |
 | Fundamentals | **Upstox** Company Fundamentals API | Free | It has no filing dates, so `available_from` must be estimated from SEBI's results deadlines: 45 days after quarters 1–3, 60 days after the financial year. These rows are flagged as estimated. A company that files late would leak a few days of look-ahead into backtests |
 | Delisted history (D5) | **None** | Free | No free licensed source exists. Every backtest is labelled as carrying survivorship bias |
 | Benchmark | **Approximate TRI** (Nifty 500 price index + dividend yield ÷ 12) | Free | Labelled "approx. TRI" everywhere. Email indices@nse.co.in about the licensed series |
 | Transcripts for Phase 1b | **PDFs you download yourself** from company or exchange sites | Free | Loaded with `make ingest ARGS="transcript ..."` |
 | Guidance extraction (Phase 1b) | **Claude Haiku 5.5 on the Batches API**, plus a free manual path | Under ₹0.25 per transcript; the only paid step | Capped by the budget settings. You can also enter rows by hand at no cost |
+
+## Upstox: verified (4 Dec 2026)
+
+Checked against Upstox's developer documentation and the live instrument files from this build environment.
+
+| What | Verified fact |
+| --- | --- |
+| Token | The Analytics Token is free, read-only and valid for 1 year, with one per account and no authorization redirect. It covers Historical Data, Market Quote, Fundamentals and more, with no static IP needed |
+| Rate limits | Standard APIs allow 50/s, 500/min and 2,000 per 30 min. The app uses 1/s, so a nightly refresh of about 5,500 stocks takes about 90 minutes |
+| Daily candles | `GET /v3/historical-candle/{instrument_key}/days/1/{to}/{from}`. History goes back to Jan 2000, up to 10 years per request. Rows are `[timestamp+05:30, open, high, low, close, volume, oi]` |
+| Instruments | Public gzip JSON (`NSE.json.gz`, `BSE.json.gz`, `suspended-instrument.json.gz`) with `isin`, `trading_symbol`, `exchange_token`, and `instrument_type`, which is the NSE series or BSE group. Equity key: `NSE_EQ\|<ISIN>`. Indices: `NSE_INDEX\|Nifty 500` and the sector indices |
+| Security master | Built from these files: **5,545 active equities** on 4 Dec 2026 (NSE main 2,638, NSE SME 582, BSE 4,831, both 2,506). No manual exchange downloads needed |
+| Fundamentals | `/v2/fundamentals/{isin}/income-statement` (quarterly or yearly), `balance-sheet`, `cash-flow`, `share-holdings`, `corporate-actions` and `company-profile`. Values are in ₹ crore, periods are labelled like "Mar 2026", and **there are no filing dates** |
+
+**What the free fundamentals cover.** Filled: revenue, operating profit (used as EBITDA), PAT, net worth (assets minus liabilities), CFO, cash, promoter, FII and DII holdings, dividends, bonuses, and the industry from the company profile. **Not available**, so these factors stay empty: borrowings (debt/equity, EV/EBITDA, ROCE, interest cover), capex (FCF yield), promoter pledges, and bank asset-quality ratios (GNPA, NNPA, CASA, CAR, credit cost). In total, 17 of the 27 factors can be computed from free data.
+
+**Data handling, and why:**
+- **Unadjusted EPS:** Upstox EPS history is not adjusted for bonuses (Reliance FY23 ₹98.59, FY25 ₹51.47 after a 1:1 bonus). The app therefore computes P/E as market cap ÷ TTM PAT and scales share counts by later bonuses and splits.
+- **No filing dates:** `available_from` is estimated from SEBI's deadlines (results +45 days, or +60 for March; shareholding +21) and flagged `available_from_estimated`.
+- **Splits:** the ratio format for splits is undocumented, so splits are skipped rather than guessed. Candles are already split-adjusted.
 
 ## Scores against the six SPEC criteria
 

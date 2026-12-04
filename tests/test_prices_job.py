@@ -14,6 +14,7 @@ from tests.test_prices import _fake, _load_securities
 Conn = psycopg.Connection[TupleRow]
 SETTINGS = Settings(
     _env_file=None,
+    price_source="kite",
     kite_api_key="test",
     kite_api_secret="secret",
     kite={"index_codes": ["NIFTY 50"], "historical_requests_per_second": 1000.0},
@@ -53,3 +54,22 @@ def test_runs_once_with_a_session(db: Conn) -> None:
     ).fetchone()
     assert status == ("succeeded",)
     assert run_prices(db, SETTINGS, now=LATE, client_factory=lambda s, t: kite) == "done-already"
+
+
+@pytest.mark.integration
+def test_overlapping_attempt_returns_busy(db: Conn, schema_url: str) -> None:
+    from services.db import connect
+    from services.worker.locks import PRICES_LOCK
+
+    other = connect(schema_url)
+    other.autocommit = True
+    try:
+        other.execute("SELECT pg_advisory_lock(%s)", (PRICES_LOCK,))
+
+        def factory(s: Settings, token: str) -> KiteClient:
+            raise AssertionError("must not start while another run holds the lock")
+
+        assert run_prices(db, SETTINGS, now=EVENING, client_factory=factory) == "busy"
+    finally:
+        other.execute("SELECT pg_advisory_unlock(%s)", (PRICES_LOCK,))
+        other.close()

@@ -8,6 +8,8 @@ from psycopg.rows import TupleRow
 
 KITE_NOT_CONNECTED = "kite_not_connected"
 PRICE_RUN_SKIPPED = "price_run_skipped"
+UPSTOX_NOT_CONFIGURED = "upstox_not_configured"
+UPSTOX_TOKEN_REJECTED = "upstox_token_rejected"
 
 
 @dataclass(frozen=True)

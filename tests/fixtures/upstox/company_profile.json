@@ -1,0 +1,17 @@
+{
+  "status": "success",
+  "data": {
+    "company_profile": "Reliance Industries Limited is engaged in the activities of hydrocarbon exploration and production, petroleum refining and marketing, petrochemicals, advanced materials and composites, renewables, retail and digital services.",
+    "sector": "Refineries",
+    "sector_market_cap_inr": {
+      "value": 1942866.05,
+      "unit": "crore",
+      "formatted": "1,942,866.05 Cr"
+    },
+    "sector_market_cap_usd": {
+      "value": 215.87,
+      "unit": "billion",
+      "formatted": "$215.87B"
+    }
+  }
+}

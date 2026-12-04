@@ -116,6 +116,8 @@ def cmd_prices(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> Non
         client_factory=lambda s, token: make_client(s, token),
     )
     print(f"prices: {outcome}")
+    if outcome == "not-configured":
+        print("Set UPSTOX_ANALYTICS_TOKEN in .env, or PRICE_SOURCE=kite to use Kite.")
     if outcome == "waiting":
         print("No Kite session today. Log in at http://localhost:8000/kite/login, then rerun.")
 
@@ -156,6 +158,46 @@ def cmd_transcript(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) ->
     print(f"document {result.document_id} {state}: {result.pages} pages")
     if result.empty_pages:
         print(f"  {result.empty_pages} page(s) have no text (scanned images are not read)")
+
+
+def cmd_security_master_upstox(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    from services.ingest.upstox import download_instruments
+    from services.ingest.upstox_ingest import import_security_master
+
+    result = import_security_master(conn, download_instruments, as_of=a.as_of)
+    c = sm.universe_counts(conn)
+    print(
+        f"securities: {result.inserted} new, {result.updated} updated, "
+        f"{result.marked_delisted} marked delisted"
+    )
+    print(
+        f"active: {c.active_total} (NSE main {c.nse_main}, NSE SME {c.nse_sme}, BSE {c.bse}, "
+        f"both {c.both}); suspended {c.suspended}; delisted {c.delisted}"
+    )
+
+
+def cmd_fundamentals_upstox(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    from services.ingest.upstox import UpstoxNotConfigured, make_upstox_client
+    from services.ingest.upstox_ingest import fundamentals_targets, ingest_upstox_fundamentals
+
+    settings = get_settings()
+    try:
+        client = make_upstox_client(settings)
+    except UpstoxNotConfigured as exc:
+        sys.exit(str(exc))
+    isins = fundamentals_targets(conn, as_of=a.as_of, all_active=a.all)
+    if a.isin:
+        isins = [i.upper() for i in a.isin]
+    if a.limit:
+        isins = isins[: a.limit]
+    print(f"fetching fundamentals for {len(isins)} stocks (7 calls each at 1 a second)")
+    res = ingest_upstox_fundamentals(
+        conn, client, isins, statement_type=settings.upstox.statement_type
+    )
+    print(
+        f"{res.rows} rows, {res.actions} corporate actions ({res.actions_skipped} skipped), "
+        f"{res.classified} classified, {len(res.failures)} failures"
+    )
 
 
 def cmd_gates(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
@@ -217,6 +259,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--date", type=date.fromisoformat, required=True, help="date of the call")
     s.add_argument("--period", help="period discussed, such as Q2FY27")
     s.set_defaults(func=cmd_transcript)
+
+    sub.add_parser(
+        "security-master-upstox", help="build the security master from Upstox's instrument files"
+    ).set_defaults(func=cmd_security_master_upstox)
+    s = sub.add_parser("fundamentals-upstox", help="Upstox fundamentals, actions, classification")
+    s.add_argument("--all", action="store_true", help="every active stock, not only gate-passers")
+    s.add_argument("--isin", action="append")
+    s.add_argument("--limit", type=int)
+    s.set_defaults(func=cmd_fundamentals_upstox)
 
     sub.add_parser("prices", help="run tonight's price update now").set_defaults(func=cmd_prices)
     sub.add_parser("news", help="poll RSS feeds for the watchlist").set_defaults(func=cmd_news)

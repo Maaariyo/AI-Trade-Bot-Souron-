@@ -45,8 +45,13 @@ def price_gate_results(
                percentile_cont(0.5) WITHIN GROUP (ORDER BY dp.traded_value_paise),
                count(dp.trade_date)
         FROM securities s
-        LEFT JOIN daily_prices dp
-          ON dp.isin = s.isin AND dp.trade_date > %s AND dp.trade_date <= %s
+        LEFT JOIN (
+            -- one row per stock and day: NSE when both exchanges have a price
+            SELECT DISTINCT ON (isin, trade_date) isin, trade_date, traded_value_paise
+            FROM daily_prices
+            WHERE trade_date > %s AND trade_date <= %s
+            ORDER BY isin, trade_date, exchange = 'NSE' DESC
+        ) dp ON dp.isin = s.isin
         WHERE s.status <> 'DELISTED'
         GROUP BY s.isin, s.status, s.surveillance
         ORDER BY s.isin

@@ -4,7 +4,31 @@ The Phase 1 code is tested against hand-written sample files only. These steps l
 
 Nothing here fetches from nseindia.com or bseindia.com automatically (CLAUDE.md non-negotiable 5). Where a step uses an exchange file, you download it yourself, for personal research use.
 
-## 1. Security master (weekly)
+## Fast path: Upstox (default, decision D1)
+
+Everything below the fast path is the manual fallback. With Upstox you need one token and no daily login.
+
+1. In Upstox's Developer Apps, generate an **Analytics Token** (free, read-only, valid 1 year). Put it in `.env` as `UPSTOX_ANALYTICS_TOKEN` and keep `PRICE_SOURCE=upstox`. Then run `make up`.
+2. Load the data, in this order:
+
+```bash
+make ingest ARGS="security-master-upstox"   # about 5,500 NSE and BSE equities, in seconds
+make ingest ARGS="prices"                   # first run backfills 5 years: about 90 minutes at 1 request a second
+make ingest ARGS="gates"                    # how many pass the price gates; write the count into SPEC section 5
+make ingest ARGS="fundamentals-upstox"      # stocks past the gates: 7 calls each, about 3 hours the first time
+make screen
+```
+
+3. After that the worker runs everything itself:
+   - prices, with a security-master refresh, at 18:30 IST on weekdays;
+   - fundamentals on Saturdays at 07:30 IST;
+   - the screen at 23:30 IST.
+
+   If the token expires or is revoked, the dashboard shows an alert.
+
+What the free data can't fill, and why some factors stay empty, is in `docs/VENDORS.md`.
+
+## 1. Security master (weekly, manual fallback)
 
 Download three files by hand:
 
@@ -43,7 +67,7 @@ make ingest ARGS="surveillance --gsm ~/Downloads/gsm.csv --asm ~/Downloads/asm.c
 
 Each file replaces the previous list of that kind. GSM is applied first, so a stock on both lists stays GSM.
 
-## 3. Prices from Kite Connect (every weekday)
+## 3. Prices from Kite Connect (fallback: `PRICE_SOURCE=kite`)
 
 1. Create a Kite Connect app (₹500 a month). Set its redirect URL to `http://localhost:8000/kite/callback`.
 2. Put `KITE_API_KEY` and `KITE_API_SECRET` in `.env`, then run `make up` again.

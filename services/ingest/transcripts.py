@@ -9,22 +9,20 @@ hand. Text is extracted per page and stored, so the quote check can search it.
 
 import hashlib
 import io
-import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
-from urllib.parse import urlparse
 
 import psycopg
 from psycopg.rows import TupleRow
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+from services.ingest.safe_fetch import FetchRefused, fetch_https
+
 DocType = Literal["TRANSCRIPT", "PRESENTATION", "ANNUAL_REPORT"]
 
 MAX_PDF_BYTES = 25_000_000
-# CLAUDE.md non-negotiable 5: never fetch from these programmatically.
-BLOCKED_HOSTS = ("nseindia.com", "bseindia.com", "screener.in", "moneycontrol.com")
 
 
 class DocumentError(ValueError):
@@ -42,27 +40,12 @@ def extract_pages(pdf: bytes) -> list[str]:
         raise DocumentError(f"unreadable PDF: {exc}") from exc
 
 
-def _blocked(host: str) -> bool:
-    host = host.lower()
-    return any(host == b or host.endswith("." + b) for b in BLOCKED_HOSTS)
-
-
 def fetch_pdf(url: str, *, timeout: float = 30.0) -> bytes:
-    """Fetch one owner-supplied PDF URL. Exchange and aggregator sites are refused."""
-    parts = urlparse(url)
-    if parts.scheme != "https" or not parts.hostname:
-        raise DocumentError(f"URL must be https: {url}")
-    if _blocked(parts.hostname):
-        raise DocumentError(
-            f"{parts.hostname} is not fetched automatically (CLAUDE.md rule 5). "
-            "Download the PDF yourself and pass --file."
-        )
-    req = urllib.request.Request(url, headers={"User-Agent": "NiveshCouncil/0.1 (personal)"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data: bytes = resp.read(MAX_PDF_BYTES + 1)
-    if len(data) > MAX_PDF_BYTES:
-        raise DocumentError(f"PDF larger than {MAX_PDF_BYTES} bytes")
-    return data
+    """Fetch one owner-supplied PDF URL; redirects are re-checked (safe_fetch.py)."""
+    try:
+        return fetch_https(url, max_bytes=MAX_PDF_BYTES, timeout=timeout)
+    except FetchRefused as exc:
+        raise DocumentError(str(exc)) from exc
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,8 @@ check, or that the owner approves, can be used (CLAUDE.md rule 10).
 
 import hashlib
 import json
+import re
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -148,9 +150,19 @@ def pending_documents(
         """
         SELECT d.id, d.isin, s.name, d.doc_type, d.doc_date, d.period_label
         FROM documents d JOIN securities s USING (isin)
-        WHERE NOT EXISTS (
-            SELECT 1 FROM extraction_runs r
-            WHERE r.document_id = d.id AND r.status IN ('SUBMITTED', 'SUCCEEDED', 'REFUSED'))
+        WHERE (
+            -- never sent
+            NOT EXISTS (SELECT 1 FROM extraction_runs r WHERE r.document_id = d.id)
+            -- or some part failed and has not since succeeded, been refused, or been resent
+            OR EXISTS (
+                SELECT 1 FROM extraction_runs f
+                WHERE f.document_id = d.id AND f.status = 'FAILED'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM extraction_runs g
+                      WHERE g.document_id = d.id
+                        AND regexp_replace(g.custom_id, '-try[0-9]+$', '')
+                            = regexp_replace(f.custom_id, '-try[0-9]+$', '')
+                        AND g.status IN ('SUBMITTED', 'SUCCEEDED', 'REFUSED'))))
           AND (%(isins)s::text[] IS NULL OR d.isin = ANY(%(isins)s::text[]))
         ORDER BY d.doc_date, d.id
         LIMIT %(limit)s
@@ -194,7 +206,15 @@ def plan_requests(
         ]
         if not pages:
             continue
+        attempts: dict[str, list[str]] = defaultdict(list)
+        for cid, status in conn.execute(
+            "SELECT custom_id, status FROM extraction_runs WHERE document_id = %s", (doc.id,)
+        ):
+            attempts[re.sub(r"-try[0-9]+$", "", cid)].append(status)
         for part, chunk in enumerate(_page_chunks(pages, budget_chars), start=1):
+            base = f"guidance-doc{doc.id}-part{part}"
+            if {"SUBMITTED", "SUCCEEDED", "REFUSED"} & set(attempts[base]):
+                continue  # this part is done or in flight; only failed parts are resent
             header = (
                 f"Company: {doc.company} (ISIN {doc.isin})\n"
                 f"Document: {doc.doc_type.lower().replace('_', ' ')} dated {doc.doc_date:%d %b %Y}"
@@ -209,7 +229,8 @@ def plan_requests(
             )
             planned.append(
                 PlannedRequest(
-                    custom_id=f"guidance-doc{doc.id}-part{part}",
+                    # A new id per attempt keeps every earlier attempt's audit row.
+                    custom_id=f"{base}-try{len(attempts[base]) + 1}",
                     document_id=doc.id,
                     first_page=chunk[0][0],
                     last_page=chunk[-1][0],
@@ -264,11 +285,8 @@ def submit(
         cur.executemany(
             """
             INSERT INTO extraction_runs (document_id, custom_id, batch_id, pages,
-                model_requested, prompt_sha256, status, submitted_at)
-            VALUES (%s, %s, %s, int4range(%s, %s, '[]'), %s, %s, 'SUBMITTED', %s)
-            ON CONFLICT (custom_id) DO UPDATE SET
-                batch_id = EXCLUDED.batch_id, status = 'SUBMITTED', error = NULL,
-                raw_output = NULL, submitted_at = EXCLUDED.submitted_at, completed_at = NULL
+                model_requested, prompt_sha256, status, submitted_at, estimate_usd)
+            VALUES (%s, %s, %s, int4range(%s, %s, '[]'), %s, %s, 'SUBMITTED', %s, %s)
             """,
             [
                 (
@@ -280,6 +298,7 @@ def submit(
                     p.params["model"],
                     digest,
                     now,
+                    p.estimate_usd,
                 )
                 for p in planned
             ],
@@ -342,7 +361,9 @@ def insert_rows(
     verified = 0
     for r in rows:
         low, high = sorted((r.target_low, r.target_high))
-        result = check_quote(r.quote, pages, sorted({low, high}), claimed_page=r.page)
+        result = check_quote(
+            r.quote, pages, sorted({low, high}), claimed_page=r.page, unit_stated=r.unit
+        )
         status = "QUOTE_VERIFIED" if result.verified else "EXTRACTED"
         verified += result.verified
         c_low, unit = canonical(low, r.unit)
@@ -472,12 +493,12 @@ def collect(
 def recheck(conn: psycopg.Connection[TupleRow]) -> tuple[int, int]:
     """Re-run the quote check on every EXTRACTED llm row. Returns (checked, now verified)."""
     rows = conn.execute(
-        "SELECT id, document_id, quote, target_low_stated, target_high_stated, page_no "
-        "FROM mgmt_guidance WHERE status = 'EXTRACTED' AND method = 'llm'"
+        "SELECT id, document_id, quote, target_low_stated, target_high_stated, page_no, "
+        "unit_stated FROM mgmt_guidance WHERE status = 'EXTRACTED' AND method = 'llm'"
     ).fetchall()
     promoted = 0
     with conn.transaction():
-        for gid, doc_id, quote, low, high, page in rows:
+        for gid, doc_id, quote, low, high, page, unit in rows:
             pages = [
                 r[0]
                 for r in conn.execute(
@@ -485,7 +506,9 @@ def recheck(conn: psycopg.Connection[TupleRow]) -> tuple[int, int]:
                     (doc_id,),
                 ).fetchall()
             ]
-            res = check_quote(quote, pages, sorted({low, high}), claimed_page=page)
+            res = check_quote(
+                quote, pages, sorted({low, high}), claimed_page=page, unit_stated=unit
+            )
             conn.execute(
                 "UPDATE mgmt_guidance SET status = %s, flag = %s, page_no = %s WHERE id = %s",
                 ("QUOTE_VERIFIED" if res.verified else "EXTRACTED", res.flag, res.page_no, gid),

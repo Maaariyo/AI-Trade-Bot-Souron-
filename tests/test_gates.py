@@ -31,7 +31,10 @@ def test_price_gates(db: Conn) -> None:
     # Infosys: liquid but only 10 days of prices.
     upsert_candles(db, "INE009A01021", "NSE", _candles(_days(10), 150_000, 1_000_000))
 
+    # The same days on BSE too must not double the day count or move the median.
+    upsert_candles(db, "INE002A01018", "BSE", _candles(_days(60), 244_000, 1))
     results = {r.isin: r for r in price_gate_results(db, as_of=AS_OF)}
+    assert results["INE002A01018"].observations == 60
     assert results["INE002A01018"].passed
     assert results["INE002A01018"].median_value_paise == 244_000 * 600_000
     assert results["INE111A01019"].reasons == [

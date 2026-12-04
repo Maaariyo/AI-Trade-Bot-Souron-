@@ -37,6 +37,8 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest
+      - name: aggregate.py must stay at 100% coverage (SPEC section 13)
+        run: uv run pytest tests/test_aggregate.py -q --cov=services.council.aggregate --cov-branch --cov-fail-under=100
 
   web:
     runs-on: ubuntu-latest

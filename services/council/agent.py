@@ -1,0 +1,715 @@
+"""Run council agents end to end (Phase 3): one call loop per agent, fully audited.
+
+Each agent call uses the model and effort from config, structured outputs for
+its JSON (never a forced tool_choice, never temperature), the web search and
+web fetch server tools restricted to the SPEC allowlist with the agent's
+max_uses, the calc client tool, and prompt caching on the data pack. Before
+every call the budget caps are checked against a worst-case estimate. Every
+call, calc evaluation and final output is written to append-only audit tables.
+
+Loop: `tool_use` runs calc and continues; `pause_turn` resends the paused turn;
+`refusal` and `max_tokens` stop the agent. The final JSON is parsed, checked
+against the schema and the validator; a failure is sent back once with the
+errors, then the output is marked INVALID.
+
+Web search always returns citations, and the API refuses citations together
+with `output_config.format`. In "auto" mode, if the combined call is refused
+that way, the agent switches to two calls: research with the tools and no
+schema, then formatting with the schema and only calc. Sources found in the
+research call still count for the validator.
+"""
+
+import base64
+import hashlib
+import io
+import json
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlparse
+
+import anthropic
+import psycopg
+from psycopg.rows import TupleRow
+from psycopg.types.json import Jsonb
+from pydantic import ValidationError
+
+from services.config import Settings
+from services.council.datapack import DataPack, build_pack, store_pack
+from services.council.schemas import AgentId, AgentOpinion, OpinionOut, output_schema
+from services.council.tools.calc import TOOL_DEFINITION, TOOL_NAME, Calculator
+from services.council.validator import PackIndex, Sources, validate
+from services.llm.costs import BudgetExceeded, Usage, check_budget, cost_usd, record_usage
+
+AGENTS_DIR = Path(__file__).parent / "agents"
+CHARS_PER_TOKEN = 3
+SEARCH_RESULT_TOKENS = 4_000  # worst-case allowance per search for the budget estimate
+MAX_DOMAINS = 64
+MAX_PDF_CHARS = 2_000_000
+
+
+class MessagesAPI(Protocol):
+    """`anthropic.Anthropic().beta.messages`, or a fake in tests."""
+
+    def create(self, **kwargs: Any) -> Any: ...
+
+
+def prompt_text(agent_id: str) -> str:
+    return (AGENTS_DIR / f"{agent_id}.md").read_text(encoding="utf-8")
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def jsonable(x: Any) -> Any:
+    """SDK objects and plain containers to JSON-ready values."""
+    if hasattr(x, "model_dump"):
+        return x.model_dump(mode="json", exclude_none=True)
+    if isinstance(x, dict):
+        return {k: jsonable(v) for k, v in x.items()}
+    if isinstance(x, list | tuple):
+        return [jsonable(v) for v in x]
+    return x
+
+
+def _host(url: str) -> str | None:
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return host.removeprefix("www.") or None
+
+
+def domains_for(
+    settings: Settings, ir_domain: str | None, pack: DataPack
+) -> tuple[list[str], list[str]]:
+    """(search allowlist, fetch allowlist). Fetch adds the hosts of documents the owner
+    loaded, so their source pages can be read."""
+    search = list(
+        dict.fromkeys(settings.council.allowed_domains + ([ir_domain] if ir_domain else []))
+    )
+    doc_hosts = [
+        h for d in pack.data.get("documents", {}).values() if (h := _host(d.get("url", "")))
+    ]
+    fetch = list(dict.fromkeys(search + doc_hosts))
+    return search[:MAX_DOMAINS], fetch[:MAX_DOMAINS]
+
+
+def web_tools(
+    settings: Settings,
+    agent_id: str,
+    model: str,
+    search_domains: list[str],
+    fetch_domains: list[str],
+) -> list[dict[str, Any]]:
+    council = settings.council
+    n_search = council.search_max_uses.get(agent_id, 0)
+    n_fetch = council.fetch_max_uses.get(agent_id, 0)
+    if not n_search and not n_fetch:
+        return []
+    versions = council.web_tools.get(model)
+    if versions is None:
+        raise ValueError(f"no web tool versions configured for {model} (council.web_tools)")
+    tools: list[dict[str, Any]] = []
+    if n_search:
+        tools.append(
+            {
+                "type": versions.search,
+                "name": "web_search",
+                "max_uses": n_search,
+                "allowed_domains": search_domains,
+            }
+        )
+    if n_fetch:
+        fetch: dict[str, Any] = {
+            "type": versions.fetch,
+            "name": "web_fetch",
+            "max_uses": n_fetch,
+            "allowed_domains": fetch_domains,
+            "max_content_tokens": council.fetch_max_content_tokens,
+        }
+        if council.fetch_direct and versions.fetch >= "web_fetch_20260209":
+            fetch["allowed_callers"] = ["direct"]
+        tools.append(fetch)
+    return tools
+
+
+# --- Reading responses -------------------------------------------------------------------
+
+
+def _document_text(doc: dict[str, Any]) -> str | None:
+    source = doc.get("source") or {}
+    if source.get("type") == "text":
+        return str(source.get("data") or "") or None
+    if source.get("type") == "base64" and source.get("media_type") == "application/pdf":
+        from pypdf import PdfReader
+
+        try:
+            reader = PdfReader(io.BytesIO(base64.b64decode(source.get("data") or "")))
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+        except Exception:  # an unreadable PDF just gives no checkable text
+            return None
+        return text[:MAX_PDF_CHARS] or None
+    return None
+
+
+def collect_sources(blocks: Sequence[dict[str, Any]], sources: Sources) -> None:
+    """Record every URL a search or fetch returned, with whatever text is readable."""
+    for b in blocks:
+        kind = b.get("type")
+        if kind == "web_search_tool_result" and isinstance(b.get("content"), list):
+            for r in b["content"]:
+                if isinstance(r, dict) and r.get("url"):
+                    sources.add(r["url"], r.get("title"))
+        elif kind == "web_fetch_tool_result":
+            c = b.get("content") or {}
+            if c.get("type") == "web_fetch_result" and c.get("url"):
+                sources.add(c["url"], _document_text(c.get("content") or {}))
+        elif kind == "text":
+            for cit in b.get("citations") or []:
+                if isinstance(cit, dict) and cit.get("url"):
+                    sources.add(cit["url"], cit.get("cited_text"))
+
+
+def final_text(blocks: Sequence[dict[str, Any]]) -> str:
+    """The text after the last tool block (thinking blocks are skipped)."""
+    texts: list[str] = []
+    for b in blocks:
+        if b.get("type") == "text":
+            texts.append(str(b.get("text") or ""))
+        elif b.get("type") not in ("thinking", "redacted_thinking"):
+            texts = []
+    return "".join(texts).strip()
+
+
+def parse_opinion(text: str) -> tuple[OpinionOut | None, list[str]]:
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            raw = json.loads(m.group(0)) if m else None
+        except json.JSONDecodeError:
+            raw = None
+    if not isinstance(raw, dict):
+        return None, ["the reply was not a JSON object"]
+    try:
+        return OpinionOut.model_validate(raw), []
+    except ValidationError as e:
+        return None, [
+            f"schema: {'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()
+        ]
+
+
+def usage_of(response: Any) -> Usage:
+    u = response.usage
+    stu = getattr(u, "server_tool_use", None)
+    return Usage(
+        input_tokens=u.input_tokens or 0,
+        output_tokens=u.output_tokens or 0,
+        cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
+        cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+        web_search_requests=getattr(stu, "web_search_requests", 0) or 0,
+        web_fetch_requests=getattr(stu, "web_fetch_requests", 0) or 0,
+    )
+
+
+# --- The run -------------------------------------------------------------------------------
+
+
+@dataclass
+class RunContext:
+    conn: psycopg.Connection[TupleRow]
+    settings: Settings
+    api: MessagesAPI
+    run_id: int
+    pack: DataPack
+    index: PackIndex
+    search_domains: list[str]
+    fetch_domains: list[str]
+    now: Callable[[], datetime]
+    spent_usd: Decimal = Decimal(0)
+
+
+@dataclass
+class AgentResult:
+    agent_id: str
+    round: int
+    status: str
+    opinion: AgentOpinion | None
+    errors: list[str]
+    attempts: int
+    cost_usd: Decimal
+    models_served: list[str]
+    calls: int
+    mode: str
+
+
+class _Stop(Exception):
+    def __init__(self, status: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class _SplitNeeded(Exception):
+    pass
+
+
+@dataclass
+class _Agent:
+    ctx: RunContext
+    agent_id: str
+    round_no: int
+    model: str
+    effort: str
+    prompt: str
+    schema: dict[str, Any]
+    web: list[dict[str, Any]]
+    calc: Calculator
+    sources: Sources = field(default_factory=Sources)
+    attempt: int = 1
+    seq: int = 0
+    continuations: int = 0
+    cost: Decimal = Decimal(0)
+    served: list[str] = field(default_factory=list)
+
+    @property
+    def prompt_sha(self) -> str:
+        return sha256(self.prompt)
+
+    def pack_block(self) -> dict[str, Any]:
+        p = self.ctx.pack
+        return {
+            "type": "text",
+            "text": f'<data_pack sha256="{p.sha256}">\n{p.text}\n</data_pack>',
+            "cache_control": {"type": "ephemeral"},
+        }
+
+    def task(self) -> str:
+        meta = self.ctx.pack.data["meta"]
+        return (
+            f"Stock: {meta['name']} (ISIN {meta['isin']}). As of {meta['as_of']}. "
+            f"Round {self.round_no}, blind: you have not seen the other agents' views.\n"
+            f"Web search is limited to: {', '.join(self.ctx.search_domains)}."
+        )
+
+    def _estimate(self, params: dict[str, Any]) -> tuple[Decimal, int]:
+        council = self.ctx.settings.council
+        chars = sum(
+            len(json.dumps(jsonable(params[k]), ensure_ascii=False))
+            for k in ("system", "messages", "tools", "output_config")
+            if k in params
+        )
+        n_search = sum(
+            t.get("max_uses", 0) for t in params.get("tools", []) if t.get("name") == "web_search"
+        )
+        n_fetch = sum(
+            t.get("max_uses", 0) for t in params.get("tools", []) if t.get("name") == "web_fetch"
+        )
+        tokens = (
+            chars // CHARS_PER_TOKEN
+            + n_search * SEARCH_RESULT_TOKENS
+            + n_fetch * council.fetch_max_content_tokens
+        )
+        usage = Usage(
+            input_tokens=tokens, output_tokens=params["max_tokens"], web_search_requests=n_search
+        )
+        return cost_usd(self.ctx.settings, self.model, usage, batch=False), tokens
+
+    def _audit_messages(self, messages: list[dict[str, Any]]) -> Any:
+        dumped = jsonable(messages)
+        marker = f'<data_pack sha256="{self.ctx.pack.sha256}">'
+        for m in dumped:
+            for b in m.get("content", []) if isinstance(m.get("content"), list) else []:
+                if isinstance(b, dict) and str(b.get("text", "")).startswith(marker):
+                    b["text"] = marker + " (stored in council_packs) </data_pack>"
+        return dumped
+
+    def _record_call(
+        self, params: dict[str, Any], response: Any, usage: Usage, cost: Decimal, error: str | None
+    ) -> None:
+        ctx = self.ctx
+        ctx.conn.execute(
+            """
+            INSERT INTO council_calls (run_id, agent_id, round, attempt, seq, prompt_sha256,
+                schema_sha256, model_requested, model_served, effort, tools, request_messages,
+                response, stop_reason, error, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, web_search_requests, web_fetch_requests, cost_usd, at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s)
+            """,
+            (
+                ctx.run_id,
+                self.agent_id,
+                self.round_no,
+                self.attempt,
+                self.seq,
+                self.prompt_sha,
+                sha256(json.dumps(self.schema, sort_keys=True)),
+                self.model,
+                getattr(response, "model", None),
+                self.effort,
+                Jsonb(params.get("tools", [])),
+                Jsonb(self._audit_messages(params["messages"])),
+                Jsonb(jsonable(response)) if response is not None else None,
+                getattr(response, "stop_reason", None),
+                error,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.web_search_requests,
+                usage.web_fetch_requests,
+                cost,
+                ctx.now(),
+            ),
+        )
+
+    def call(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], with_schema: bool
+    ) -> Any:
+        """One API call, after the budget and prompt-size checks."""
+        ctx, council = self.ctx, self.ctx.settings.council
+        self.seq += 1
+        if self.seq > council.max_calls_per_agent:
+            raise _Stop("FAILED", f"more than {council.max_calls_per_agent} calls")
+        output_config: dict[str, Any] = {"effort": self.effort}
+        if with_schema:
+            output_config["format"] = {"type": "json_schema", "schema": self.schema}
+        params: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": council.max_tokens,
+            "system": [{"type": "text", "text": self.prompt}],
+            "messages": messages,
+            "tools": tools,
+            "output_config": output_config,
+        }
+        if self.model in council.fallback_models:
+            params["betas"] = [council.fallback_beta]
+            params["fallbacks"] = "default"
+        estimate, tokens = self._estimate(params)
+        ceiling = council.prompt_token_ceiling.get(self.model)
+        if ceiling is not None and tokens > ceiling:
+            raise _Stop(
+                "FAILED",
+                f"prompt could reach {tokens} tokens; {self.model} is capped "
+                f"at {ceiling} (CLAUDE.md)",
+            )
+        try:
+            check_budget(
+                ctx.conn, ctx.settings, estimate, now=ctx.now(), run_spent_usd=ctx.spent_usd
+            )
+        except BudgetExceeded as e:
+            raise _Stop("BUDGET", str(e)) from None
+        try:
+            response = ctx.api.create(**params)
+        except anthropic.BadRequestError as e:
+            self._record_call(params, None, Usage(), Decimal(0), str(e))
+            if (
+                "citation" in str(e).lower()
+                and with_schema
+                and any(t.get("name") == "web_search" for t in tools)
+            ):
+                raise _SplitNeeded from None
+            raise _Stop("FAILED", f"API refused the request: {e}") from None
+        except anthropic.APIError as e:
+            self._record_call(params, None, Usage(), Decimal(0), str(e))
+            raise _Stop("FAILED", f"API error: {e}") from None
+        usage = usage_of(response)
+        served = getattr(response, "model", None) or self.model
+        cost = record_usage(
+            ctx.conn,
+            ctx.settings,
+            purpose=f"council:{self.agent_id}",
+            request_ref=f"run{ctx.run_id}-{self.agent_id}-r{self.round_no}-{self.seq}",
+            model_requested=self.model,
+            model_served=served,
+            usage=usage,
+            batch=False,
+            at=ctx.now(),
+        )
+        self.cost += cost
+        ctx.spent_usd += cost
+        self.served.append(served)
+        self._record_call(params, response, usage, cost, None)
+        collect_sources(jsonable(list(response.content)), self.sources)
+        return response
+
+    def converse(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], with_schema: bool
+    ) -> Any:
+        """Call until the model ends its turn, running calc and resuming paused turns."""
+        council = self.ctx.settings.council
+        while True:
+            response = self.call(messages, tools, with_schema)
+            stop = response.stop_reason
+            if stop == "refusal":
+                details = getattr(response, "stop_details", None)
+                raise _Stop("REFUSED", f"refused: {jsonable(details)}")
+            if stop == "max_tokens":
+                raise _Stop("FAILED", "output hit max_tokens")
+            messages.append({"role": "assistant", "content": response.content})
+            if stop == "pause_turn":
+                self.continuations += 1
+                if self.continuations > council.max_continuations:
+                    raise _Stop("FAILED", "too many paused turns")
+                continue
+            if stop == "tool_use":
+                messages.append({"role": "user", "content": self.run_tools(response.content)})
+                continue
+            return response
+
+    def run_tools(self, content: Sequence[Any]) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for block in jsonable(list(content)):
+            if block.get("type") != "tool_use":
+                continue
+            expression = (block.get("input") or {}).get("expression")
+            if block.get("name") != TOOL_NAME or not isinstance(expression, str):
+                results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block["id"],
+                        "is_error": True,
+                        "content": "unknown tool or bad input",
+                    }
+                )
+                continue
+            record = self.calc.evaluate(expression)
+            self.ctx.conn.execute(
+                "INSERT INTO council_calc_calls (run_id, agent_id, round, calc_id, expression, "
+                "inputs, value, error, at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    self.ctx.run_id,
+                    self.agent_id,
+                    self.round_no,
+                    record.id,
+                    record.expression,
+                    Jsonb(record.inputs),
+                    record.value,
+                    record.error,
+                    self.ctx.now(),
+                ),
+            )
+            result: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": block["id"],
+                "content": record.tool_result(),
+            }
+            if record.error is not None:
+                result["is_error"] = True
+            results.append(result)
+        return results
+
+    def check(self, response: Any) -> tuple[OpinionOut | None, list[str], str]:
+        text = final_text(jsonable(list(response.content)))
+        out, errors = parse_opinion(text)
+        if out is not None:
+            errors = validate(
+                out,
+                agent_id=self.agent_id,
+                pack=self.ctx.index,
+                calcs=self.calc.results,
+                sources=self.sources,
+            ).errors
+        return out, errors, text
+
+
+RETRY = (
+    "Your JSON failed validation:\n{errors}\n\nReturn the corrected JSON in the same "
+    "schema. Every number in a claim or the thesis must match a pack field cited in that "
+    "point's evidence, a calc result you cite, or a page you fetched. Use calc for derived "
+    "numbers, and drop any number you can't support."
+)
+RESEARCH = (
+    "First research the stock through your lens, using the tools if they help. Then write "
+    "research notes: the facts you will rely on, each with its source (pack field path, calc "
+    "id, or fetched URL). Don't write the JSON yet."
+)
+
+
+def _final_loop(
+    agent: _Agent, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+) -> tuple[OpinionOut | None, list[str], str]:
+    out, errors, text = agent.check(agent.converse(messages, tools, with_schema=True))
+    if errors:
+        agent.attempt = 2
+        messages.append(
+            {"role": "user", "content": RETRY.format(errors="\n".join(f"- {e}" for e in errors))}
+        )
+        out, errors, text = agent.check(agent.converse(messages, tools, with_schema=True))
+    return out, errors, text
+
+
+def _run_combined(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": [
+                agent.pack_block(),
+                {"type": "text", "text": agent.task() + "\n\nReturn your opinion as JSON."},
+            ],
+        }
+    ]
+    return _final_loop(agent, messages, [*agent.web, TOOL_DEFINITION])
+
+
+def _run_split(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
+    research: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": [
+                agent.pack_block(),
+                {"type": "text", "text": agent.task() + "\n\n" + RESEARCH},
+            ],
+        }
+    ]
+    notes = final_text(
+        jsonable(
+            list(agent.converse(research, [*agent.web, TOOL_DEFINITION], with_schema=False).content)
+        )
+    )
+    retrieved = "\n".join(f"- {u}" for u in agent.sources.texts) or "- none"
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": [
+                agent.pack_block(),
+                {
+                    "type": "text",
+                    "text": (
+                        f"{agent.task()}\n\n"
+                        f"Your research notes from the previous step:\n{notes}\n\n"
+                        f"Pages you retrieved (cite these URLs as evidence):\n{retrieved}\n\n"
+                        "Calc ids from the research step stay valid. Return your opinion as JSON."
+                    ),
+                },
+            ],
+        }
+    ]
+    return _final_loop(agent, messages, [TOOL_DEFINITION])
+
+
+def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentResult:
+    settings = ctx.settings
+    model = settings.models.id(settings.council.tier(agent_id))
+    agent = _Agent(
+        ctx=ctx,
+        agent_id=agent_id,
+        round_no=round_no,
+        model=model,
+        effort=getattr(settings.effort, agent_id),
+        prompt=prompt_text(agent_id),
+        schema=output_schema(agent_id, round_no),
+        web=web_tools(settings, agent_id, model, ctx.search_domains, ctx.fetch_domains),
+        calc=Calculator(dict(ctx.index.numbers)),
+    )
+    mode = settings.council.call_mode if agent.web else "auto"
+    out: OpinionOut | None = None
+    raw = ""
+    errors: list[str] = []
+    status = "FAILED"
+    while True:
+        try:
+            out, errors, raw = (_run_split if mode == "split" else _run_combined)(agent)
+            status = "VALID" if out is not None and not errors else "INVALID"
+        except _SplitNeeded:
+            mode = "split"
+            agent.attempt = 1
+            continue
+        except _Stop as stop:
+            status, errors = stop.status, [stop.message]
+        break
+    opinion = None
+    if out is not None and status == "VALID":
+        opinion = AgentOpinion(
+            **out.model_dump(),
+            agent_id=agent_id,
+            isin=ctx.pack.isin,
+            as_of=ctx.pack.as_of,
+            round=round_no,
+        )
+    ctx.conn.execute(
+        """
+        INSERT INTO agent_outputs (run_id, agent_id, round, status, opinion, raw_output,
+            validation_errors, attempts, prompt_sha256, model_requested, models_served,
+            cost_usd, at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            ctx.run_id,
+            agent_id,
+            round_no,
+            status,
+            Jsonb(opinion.to_record()) if opinion else None,
+            raw or None,
+            errors,
+            agent.attempt,
+            agent.prompt_sha,
+            model,
+            sorted(set(agent.served)),
+            agent.cost,
+            ctx.now(),
+        ),
+    )
+    return AgentResult(
+        agent_id,
+        round_no,
+        status,
+        opinion,
+        errors,
+        agent.attempt,
+        agent.cost,
+        sorted(set(agent.served)),
+        agent.seq,
+        mode,
+    )
+
+
+@dataclass
+class CouncilRun:
+    run_id: int
+    pack: DataPack
+    results: list[AgentResult]
+
+
+def start_run(
+    conn: psycopg.Connection[TupleRow],
+    settings: Settings,
+    isin: str,
+    as_of: date,
+    agents: Sequence[str],
+    *,
+    now: datetime,
+) -> tuple[int, DataPack]:
+    pack = build_pack(conn, isin, as_of)
+    with conn.transaction():
+        store_pack(conn, pack)
+        row = conn.execute(
+            "INSERT INTO council_runs (isin, as_of, pack_sha256, setup, agents, batch, started_at)"
+            " VALUES (%s, %s, %s, %s, %s, false, %s) RETURNING id",
+            (isin, as_of, pack.sha256, settings.council.setup, list(agents), now),
+        ).fetchone()
+    assert row is not None
+    return int(row[0]), pack
+
+
+def run_council(
+    conn: psycopg.Connection[TupleRow],
+    api: MessagesAPI,
+    settings: Settings,
+    isin: str,
+    as_of: date,
+    agents: Sequence[AgentId],
+    *,
+    now: Callable[[], datetime],
+) -> CouncilRun:
+    """Round 1 for the given agents, one after another (Phase 4 runs them in parallel)."""
+    run_id, pack = start_run(conn, settings, isin, as_of, agents, now=now())
+    ir_row = conn.execute("SELECT ir_domain FROM securities WHERE isin = %s", (isin,)).fetchone()
+    search, fetch = domains_for(settings, ir_row[0] if ir_row else None, pack)
+    ctx = RunContext(conn, settings, api, run_id, pack, pack.index(), search, fetch, now)
+    return CouncilRun(run_id, pack, [run_agent(ctx, a) for a in agents])

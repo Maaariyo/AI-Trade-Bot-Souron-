@@ -89,3 +89,34 @@ Against Kite-only (₹500 plus Tapetide ₹1,499), this costs roughly ₹1,200 m
 - **Kite** adapter for prices and index candles, with the daily-login flow, alerts and the re-adjustment re-fetch.
 - **Vendor-neutral CSV imports** for corporate actions, fundamentals and the TRI, so any vendor's export loads today.
 - **Upstox, EODHD and Tapetide** adapters come after you decide D1. Each is a new class behind the interfaces in `services/ingest/`; the tables don't change.
+
+## Claude web tools by model (Phase 3)
+
+The Phase 3 done-when asks which web search and web fetch versions Haiku 5.5 accepts.
+
+**What Anthropic's docs say (read 4 Dec 2026):**
+- Haiku 5.5 is listed as supported for web search and web fetch.
+- The dynamic-filtering versions (`web_search_20260209`, `web_fetch_20260209`) are documented for "Claude 4.6 and later models".
+- The newest versions are `web_search_20260318`, which adds `response_inclusion`, and `web_fetch_20260318`.
+
+**What the config uses:** `council.web_tools` puts all three models on `web_search_20260209` and `web_fetch_20260209`. Web fetch is sent with `allowed_callers: ["direct"]`, which turns dynamic filtering off for fetch. That keeps the fetched text in the response, so the validator can check numbers against it.
+
+**Not yet verified live.** There is no API key in the build environment. To check, run this once with your key in `.env`:
+
+```bash
+make council ARGS="probe-tools"          # free: count_tokens per model and version
+make council ARGS="probe-tools --live"   # optional: one tiny real call per pair, budget-checked
+```
+
+Paste the table here. If a model refuses a version, set it in `COUNCIL__WEB_TOOLS` or in `services/config.py`.
+
+| Model | web_search | web_fetch | Checked |
+| --- | --- | --- | --- |
+| claude-haiku-5-5 | 20260209 (expected) | 20260209 (expected) | pending: owner's probe |
+| claude-sonnet-5-5 | 20260209 (expected) | 20260209 (expected) | pending: owner's probe |
+| claude-opus-5-5 | 20260209 (expected) | 20260209 (expected) | pending: owner's probe |
+
+**Known API constraints the runner handles:**
+- **Citations:** web search always returns citations, and the API refuses citations together with `output_config.format`. When that happens, the runner switches to split mode: research with the tools, then a formatting call with the schema and only `calc`.
+- **Server-side fallback:** not offered on Haiku 5.5 or on the Batches API.
+- **PDF size:** `max_content_tokens` doesn't cap PDFs. A large fetched PDF could push a Haiku prompt towards 100K tokens. The pre-call estimate guards the request, not the fetched result.

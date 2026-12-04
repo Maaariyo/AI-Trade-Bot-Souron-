@@ -1,0 +1,204 @@
+"""`make council ISIN=...` and `make council ARGS="<command> ..."`.
+
+run          one council run (Phase 3: the Management & Governance agent) on the standard API
+pack         build and print a stock's data pack, its hash and size; free, no API call
+ir-domain    set a stock's investor-relations domain (added to the search allowlist)
+probe-tools  check which web search and web fetch versions each configured model accepts
+"""
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from datetime import UTC, date, datetime
+from typing import Any, cast
+
+import anthropic
+import psycopg
+from psycopg.rows import TupleRow
+
+from services.config import Settings, get_settings
+from services.council.agent import MessagesAPI, run_council
+from services.council.datapack import build_pack
+from services.council.schemas import AgentId
+from services.db import connect
+from services.llm.costs import BudgetExceeded, Usage, check_budget, cost_usd, record_usage
+from services.money import ist_date
+
+DISCLAIMER = (
+    "Personal research output. Not investment advice. Not from a SEBI-registered Research "
+    "Analyst or Investment Adviser."
+)
+TOOL_VERSIONS = (
+    ("web_search", "web_search_20250305"),
+    ("web_search", "web_search_20260209"),
+    ("web_search", "web_search_20260318"),
+    ("web_fetch", "web_fetch_20250910"),
+    ("web_fetch", "web_fetch_20260209"),
+    ("web_fetch", "web_fetch_20260318"),
+)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def client(settings: Settings) -> anthropic.Anthropic:
+    key = settings.anthropic_api_key
+    if key is None or not key.get_secret_value().strip():
+        sys.exit("ANTHROPIC_API_KEY is not set in .env; council runs call the Claude API.")
+    return anthropic.Anthropic(api_key=key.get_secret_value().strip())
+
+
+def _as_of(a: argparse.Namespace) -> date:
+    return date.fromisoformat(a.as_of) if a.as_of else ist_date(_now())
+
+
+def cmd_pack(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    pack = build_pack(conn, a.isin.upper(), _as_of(a))
+    if a.json:
+        print(json.dumps(pack.data, indent=2, ensure_ascii=False))
+    g = pack.data["mgmt"]["guidance"]
+    print(
+        f"pack {pack.sha256[:16]}  about {pack.token_estimate:,} tokens "
+        f"(cap 60,000)  guidance: {g['hits']} of {g['targets']} targets met "
+        f"({g['human_reviewed']} human-reviewed), {g['pending']} pending"
+    )
+
+
+def cmd_run(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    settings = get_settings()
+    api = cast(MessagesAPI, client(settings).beta.messages)
+    agents = cast(list[AgentId], a.agent or ["management_governance"])
+    run = run_council(conn, api, settings, a.isin.upper(), _as_of(a), agents, now=_now)
+    print(f"run {run.run_id}  pack {run.pack.sha256[:16]}")
+    for r in run.results:
+        print(
+            f"\n{r.agent_id}: {r.status}  attempts {r.attempts}  calls {r.calls}  "
+            f"${r.cost_usd:.4f}  served by {', '.join(r.models_served) or '-'}  mode {r.mode}"
+        )
+        if r.opinion is not None:
+            o = r.opinion
+            print(
+                f"  score {o.score:+d} ({o.stance}), confidence {o.confidence:.2f}, "
+                f"{o.horizon_months} months\n  {o.thesis}"
+            )
+            for kp in o.key_points:
+                print(f"  {kp.direction} {kp.claim}")
+        for e in r.errors:
+            print(f"  ! {e}")
+    print(f"\n{DISCLAIMER}")
+
+
+def cmd_ir_domain(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    domain = a.domain.lower().removeprefix("https://").removeprefix("www.").strip("/") or None
+    cur = conn.execute(
+        "UPDATE securities SET ir_domain = %s, updated_at = now() WHERE isin = %s",
+        (domain, a.isin.upper()),
+    )
+    if cur.rowcount != 1:
+        sys.exit(f"unknown ISIN {a.isin}")
+    print(f"{a.isin.upper()}: ir_domain = {domain}")
+
+
+def probe(
+    api: Any, settings: Settings, conn: psycopg.Connection[TupleRow] | None, *, live: bool
+) -> list[tuple[str, str, bool, str]]:
+    """(model, tool type, accepted, detail). count_tokens is free; --live sends a tiny
+    request per pair (budget-checked and recorded)."""
+    out: list[tuple[str, str, bool, str]] = []
+    models = list(dict.fromkeys(settings.models.id(t) for t in ("haiku", "sonnet", "opus")))
+    for model in models:
+        for name, version in TOOL_VERSIONS:
+            tool = {"type": version, "name": name, "max_uses": 1}
+            msgs = [{"role": "user", "content": "Reply with the word OK. Do not use any tool."}]
+            try:
+                if live:
+                    assert conn is not None
+                    est = cost_usd(
+                        settings,
+                        model,
+                        Usage(input_tokens=3000, output_tokens=64, web_search_requests=1),
+                        batch=False,
+                    )
+                    check_budget(conn, settings, est, now=_now())
+                    resp = api.messages.create(
+                        model=model,
+                        max_tokens=64,
+                        messages=msgs,
+                        tools=[tool],
+                        output_config={"effort": "low"},
+                    )
+                    u = resp.usage
+                    record_usage(
+                        conn,
+                        settings,
+                        purpose="council:probe",
+                        request_ref=version,
+                        model_requested=model,
+                        model_served=resp.model,
+                        usage=Usage(u.input_tokens or 0, u.output_tokens or 0),
+                        batch=False,
+                        at=_now(),
+                    )
+                    detail = f"served by {resp.model}, stop {resp.stop_reason}"
+                else:
+                    r = api.messages.count_tokens(model=model, messages=msgs, tools=[tool])
+                    detail = f"{r.input_tokens} input tokens"
+                out.append((model, version, True, detail))
+            except anthropic.BadRequestError as e:
+                out.append((model, version, False, str(e)[:200]))
+    return out
+
+
+def cmd_probe(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    settings = get_settings()
+    try:
+        rows = probe(client(settings), settings, conn, live=a.live)
+    except BudgetExceeded as e:
+        sys.exit(f"stopped: {e}")
+    for model, version, ok, detail in rows:
+        print(f"{model:20} {version:22} {'accepted' if ok else 'REFUSED':9} {detail}")
+    print(
+        "\nRecord the result in docs/VENDORS.md, and set council.web_tools in config if "
+        "a model needs a different version."
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    p = argparse.ArgumentParser(
+        prog="make council",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("run", help="one council run")
+    s.add_argument("--isin", required=True)
+    s.add_argument("--as-of")
+    s.add_argument("--agent", action="append", choices=["management_governance"])
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("pack", help="build a data pack (free)")
+    s.add_argument("--isin", required=True)
+    s.add_argument("--as-of")
+    s.add_argument("--json", action="store_true", help="print the whole pack")
+    s.set_defaults(fn=cmd_pack)
+    s = sub.add_parser("ir-domain", help="set a stock's investor-relations domain")
+    s.add_argument("--isin", required=True)
+    s.add_argument("--domain", required=True, help="for example ir.example.com; '' clears it")
+    s.set_defaults(fn=cmd_ir_domain)
+    s = sub.add_parser("probe-tools", help="which web tool versions each model accepts")
+    s.add_argument(
+        "--live",
+        action="store_true",
+        help="send a tiny real request per pair (a fraction of a cent each)",
+    )
+    s.set_defaults(fn=cmd_probe)
+    a = p.parse_args(argv)
+    settings = get_settings()
+    with connect(settings.database_url) as conn:
+        conn.autocommit = True
+        a.fn(conn, a)
+
+
+if __name__ == "__main__":
+    main()

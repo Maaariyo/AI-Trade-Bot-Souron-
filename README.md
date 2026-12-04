@@ -39,7 +39,7 @@ make up      # the stack in the background, waiting until healthy
 make down    # stop the stack; the database volume is kept
 ```
 
-`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen`, `make council` and `make nightly` are stubs until their phases land; they exit with an error.
+`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs the Management & Governance agent; it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="pack --isin ..."` builds a stock's data pack for free. `make nightly` is a stub until Phase 6.
 
 ## Behind a TLS-intercepting proxy
 

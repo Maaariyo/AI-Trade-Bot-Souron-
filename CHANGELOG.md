@@ -1,5 +1,42 @@
 # Changelog
 
+## 2026-12-04 — Phase 3: one council agent end to end; Phase 5 verdict maths
+
+**Council, Phase 3** (`services/council/`). Built and tested against a fake Claude API. No live call has been made, because no API key is set here.
+- **Schemas** (`schemas.py`): the model writes only its judgement fields, through structured outputs. Code adds the agent, ISIN, date and round, and derives `rating_0_10`. Score, confidence and horizon ranges, and the 120-word thesis limit, are checked after parsing.
+- **Data pack** (`datapack.py`): one canonical JSON per stock and date, hashed with SHA-256, stored once in `council_packs`, and kept under 60K tokens. When it is too big, news is trimmed first, then filings, then digests; if it still doesn't fit, the run is refused. It is point in time (strict cutoff at the end of the as-of day in IST). It holds:
+  - 5 annual years and 8 quarters, in ₹ crore;
+  - shareholding;
+  - factor percentiles from the latest screen;
+  - filings, documents, news, digests and governance events, each with its URL;
+  - the management scorecard: targets come only from QUOTE_VERIFIED or HUMAN_REVIEWED rows stated on or before the as-of date, and code computes every actual and MET or MISSED outcome. A target restated in a later call is listed but counted once.
+- **calc tool** (`tools/calc.py`): an AST whitelist over pack fields (+ − × ÷, pct_change, ratio, cagr, mean, median). It never calls `eval()`. Literals may only be powers of ten, or the years in cagr, so a calc can't launder an invented number. Every evaluation is logged with its id.
+- **Validator** (`validator.py`): rules 1–5 at 0.5% tolerance, with Indian number formats (₹, Rs, INR, lakh, crore, bn, mn and Indian grouping). It exempts fiscal labels, dates, years and durations. A number from the web counts only if a page fetched in the same run contains it; search results are encrypted, so they can't back a number. Tested on 30 valid claims (30 pass) and 30 planted fakes (30 rejected).
+- **Runner** (`agent.py`):
+  - **Request:** model and effort come from config; JSON uses `output_config.format`; there is no forced tool choice and no temperature.
+  - **Web tools:** web search and web fetch use the SPEC allowlist, plus the stock's `ir_domain`, with per-agent `max_uses`. Fetch runs without dynamic filtering so fetched text stays checkable.
+  - **Caching and fallback:** the data pack has prompt caching. Opus and Sonnet get the server-side fallback; Haiku doesn't.
+  - **Stop reasons:** `tool_use`, `pause_turn`, `refusal` and `max_tokens` are all handled.
+  - **Validation retry:** a failed output is sent back once with its errors, then marked INVALID.
+  - **Split mode:** if the API refuses citations together with structured output, the agent switches to two calls, research then formatting.
+  - **Guards before every call:** a per-run, daily and monthly budget check using a worst-case estimate, and a 100K-token ceiling for Haiku.
+- **Audit** (migration 0012): `council_packs`, `council_runs`, `council_calls`, `council_calc_calls` and `agent_outputs`. Triggers in the database refuse UPDATE, DELETE and TRUNCATE on all of these and on `llm_usage`. Each call row stores:
+  - the prompt and schema hashes;
+  - the requested and served models;
+  - the raw response;
+  - tokens, searches, fetches and cost.
+  The pack is stored once and referenced by its hash.
+- **Costs:** web searches are billed at $0.01 each. The per-run cap now counts what the run has already spent.
+- **Prompt:** `agents/management_governance.md`.
+- **CLI:** `make council ISIN=...` runs an agent. `make council ARGS="pack --isin ..."` builds a pack for free. `ir-domain` sets a stock's investor-relations site. `probe-tools` checks which web tool versions each model accepts; it uses free token counting, or tiny real calls with `--live`.
+
+**Verdict maths, Phase 5** (`aggregate.py`), built early because it needs no API:
+- Pure functions over the 5 analysts: v, C, D, K, Q, the action bands, allocation A and the advocate gap G.
+- It reproduces all three SPEC worked examples to 2 decimals, and covers every SPEC edge case and band boundary.
+- Line and branch coverage is 100%, and `make test` and CI now fail below that (`pytest-cov` added as a dev dependency).
+
+**Tests:** 272 pytest (157 new: 79 validator, 19 data pack, 23 runner, 36 aggregate) and 10 vitest pass. Ruff, mypy strict, eslint and tsc are clean.
+
 ## 2026-12-04 — Upstox connector, review fixes, hardening
 
 **Upstox connector (decision D1, free).** Verified against Upstox's docs and the live instrument files.

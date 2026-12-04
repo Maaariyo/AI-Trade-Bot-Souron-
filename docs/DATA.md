@@ -150,6 +150,20 @@ make ingest ARGS="news"
 
 Only headlines and links are stored.
 
+## 8. Council (Phase 3)
+
+The council reads only what is in the database. Load prices, fundamentals and guidance first, and run `make screen` for the as-of date.
+
+```bash
+make council ARGS="pack --isin INE002A01018"                  # free: pack hash, size, scorecard summary
+make council ARGS="pack --isin INE002A01018 --json"           # the whole pack
+make council ARGS="ir-domain --isin INE002A01018 --domain ir.example.com"   # add the IR site to the allowlist
+make council ARGS="probe-tools"                               # once: which web tool versions each model accepts
+make council ISIN=INE002A01018                                # one paid run; prints the opinion and the disclaimer
+```
+
+Budget caps (`BUDGET__*`) are checked before every call. `KILL_SWITCH=true` stops every LLM call. `COUNCIL__SETUP` sets the model mix: `premium`, `standard` (the default, with Management on Haiku) or `lean`.
+
 ## Phase 1 done-when: status
 
 | Item | Status |

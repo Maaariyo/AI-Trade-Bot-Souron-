@@ -545,6 +545,12 @@ Read CLAUDE.md and docs/SPEC.md. Implement services/factors per SPEC "Stage 1". 
 Read CLAUDE.md and docs/SPEC.md. Implement services/council: schemas.py (AgentOpinion, Rebuttal, Verdict per SPEC), datapack.py (build and hash the per-stock pack, under 60K tokens, listing every filing URL), tools/calc.py (whitelisted expression evaluator with logged ids), validator.py (rules 1-5 in SPEC, including the exemptions; retry once, then mark invalid), costs.py (tokens, searches and $ per call, requested and served model), and agents/management_governance.md. Call the model and effort set in config, with structured outputs for the JSON, the current web search tool restricted to the SPEC allowlist with the agent's max_uses, and prompt caching on the pack. Never use forced tool_choice or temperature. Check which web search and web fetch versions Haiku 5.5 accepts and record the result. Add tests: a planted unsupported number is rejected; a valid claim with a fiscal year and pack-backed counts passes; a derived percentage passes only with a calc reference.
 ```
 
+**As built (Phase 3, 4 Dec 2026).** Everything above is built and tested against a fake API. The live part of done-when (5 stocks and the Haiku tool probe) needs the owner's API key; `docs/VENDORS.md` has the commands. Decisions made while building:
+- **Web fetch runs with `allowed_callers: ["direct"]`.** Fetched text then comes back readable, so the validator can check it. Search results are encrypted, so a number seen only in a search snippet never passes.
+- **Split mode.** If the API refuses citations together with structured output, research and formatting run as two calls. Sources and calc ids carry over between them.
+- **Scorecard.** A target is counted once per (metric, detail, period). Later restatements are listed as RESTATED. Capex counts as MET within ±10% of the target, net debt when it is at or below the target, anything else when it is at or above the low end. These rules are a judgement call; change them in `datapack.outcome()`.
+- **Validator matching is by magnitude.** "Revenue fell 12%" passes against a +12% calc. The Phase 5 verifier must check direction.
+
 ### Phase 4: All seven agents, Round 1
 
 **Done when** 7 valid opinions come back for each of 10 stocks; a spot-check of 20 outputs finds every agent staying in its lens; and the Cost and latency section holds measured numbers per agent.
@@ -560,6 +566,12 @@ Read CLAUDE.md and docs/SPEC.md. Add the other six agent prompts, plus verifier.
 ```
 Read CLAUDE.md and docs/SPEC.md. Implement verifier.py (labels each key claim verified/unverified/false against the pack, calc results and fetched sources), debate.py (Round 2 cross-examination with anonymised peers and forced advocate dissent; Round 3 only when D over the analysts > 35, limited to the 3 most contested claims), aggregate.py (pure functions over the 5 analysts for v_a, C, D, K, Q, INSUFFICIENT EVIDENCE, the action bands, allocation A and the advocate gap G; no I/O), and the Chair summary. Put the three SPEC worked examples and the edge cases in unit tests. Build /stock/[isin] per the wireframe, with analysts and advocates shown separately and a debate timeline that shows each rebuttal, its verifier label and the score change.
 ```
+
+**As built (verdict maths only, 4 Dec 2026).** `aggregate.py` is built and passes the done-when maths: the three worked examples, the edge cases and 100% coverage. The verifier, debate, Chair and the Stock Council page are not built yet. Choices the SPEC leaves open:
+- INSUFFICIENT EVIDENCE leaves C, D, K and Q empty, so the card can't show a conviction built on 2 analysts.
+- An analyst with no output counts as v = 0, but its weight stays in Σw, so Q falls.
+- A is 0 when the stock's volatility is unknown.
+- Decisions use unrounded values.
 
 ### Phase 6: Nightly pipeline, cost caps, audit
 

@@ -7,7 +7,6 @@ with the council phases.
 """
 
 import re
-import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -17,6 +16,8 @@ from urllib.parse import urlparse
 import psycopg
 from defusedxml import ElementTree
 from psycopg.rows import TupleRow
+
+from services.ingest.safe_fetch import fetch_https
 
 MAX_FEED_BYTES = 2_000_000
 _ATOM = "{http://www.w3.org/2005/Atom}"
@@ -74,14 +75,8 @@ def parse_feed(xml: bytes | str) -> list[Headline]:
 
 
 def fetch_feed(url: str, *, timeout: float = 20.0) -> bytes:
-    if urlparse(url).scheme != "https":
-        raise ValueError(f"feeds must be https: {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "NiveshCouncil/0.1 (personal)"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data: bytes = resp.read(MAX_FEED_BYTES + 1)
-    if len(data) > MAX_FEED_BYTES:
-        raise ValueError(f"feed larger than {MAX_FEED_BYTES} bytes: {url}")
-    return data
+    """One feed; https only, redirects re-checked, rule-5 sites refused (safe_fetch.py)."""
+    return fetch_https(url, max_bytes=MAX_FEED_BYTES, timeout=timeout)
 
 
 @dataclass(frozen=True)

@@ -51,10 +51,10 @@ class PitFundamentals:
         self.rows[(fld, ptype)][period_end].append((avail, value))
 
     def series(self, fld: str, ptype: str, as_of: datetime) -> list[tuple[date, float]]:
-        """Each period's latest version public by `as_of`, oldest period first."""
+        """Each period's latest version public before `as_of` (strict, like the SQL cutoff)."""
         out: list[tuple[date, float]] = []
         for period_end, versions in sorted(self.rows.get((fld, ptype), {}).items()):
-            public = [v for v in versions if v[0] <= as_of]
+            public = [v for v in versions if v[0] < as_of]
             if public:
                 out.append((period_end, max(public)[1]))
         return out
@@ -82,13 +82,23 @@ def consecutive_quarters(series: list[tuple[date, float]], n: int) -> list[float
     return [v for _, v in tail]
 
 
-def ttm(pit: PitFundamentals, fld: str, as_of: datetime, *, offset: int = 0) -> float | None:
-    """Sum of 4 consecutive quarters; offset=4 gives the TTM a year earlier."""
-    s = pit.series(fld, "Q", as_of)
-    if offset:
-        s = s[:-offset] if len(s) > offset else []
-    q = consecutive_quarters(s, 4)
+def ttm(pit: PitFundamentals, fld: str, as_of: datetime) -> float | None:
+    """Sum of the latest 4 quarters, if they are consecutive."""
+    q = consecutive_quarters(pit.series(fld, "Q", as_of), 4)
     return sum(q) if q else None
+
+
+def share_factor_after(actions: list[tuple[date, float]], after: date) -> float:
+    """Product of split/bonus share factors with ex-date after `after`.
+
+    Prices from the brokers are already adjusted for every such action, so share
+    counts and per-share figures are brought into the same (current) terms.
+    """
+    factor = 1.0
+    for ex_date, f in actions:
+        if ex_date > after:
+            factor *= f
+    return factor
 
 
 def load_fundamentals(
@@ -220,22 +230,34 @@ def fundamental_factors(
     as_of: date,
     close_paise: float | None,
     month_end_closes: list[tuple[date, float]],
+    share_actions: list[tuple[date, float]] | None = None,
 ) -> tuple[dict[str, float], int | None, int]:
-    """(factor values, market cap in paise, quarters of results available)."""
+    """(factor values, market cap in paise, quarters of results available).
+
+    Share counts are scaled by later splits and bonuses, because closes are
+    adjusted for them. P/E is market cap / TTM profit after tax, so it needs no
+    per-share history; the 5-year P/E history holds today's share count
+    constant (dilution over the window is ignored).
+    """
     now = cutoff(as_of)
+    actions = share_actions or []
     out: dict[str, float | None] = {}
     shares = pit.latest_any("shares_outstanding", now)
-    mcap = close_paise * shares[1] if close_paise and shares and shares[1] > 0 else None
+    shares_now = (
+        shares[1] * share_factor_after(actions, shares[0]) if shares and shares[1] > 0 else None
+    )
+    mcap = close_paise * shares_now if close_paise and shares_now else None
     quarters = len(pit.series("revenue", "Q", now)) or len(pit.series("pat", "Q", now))
 
     # Value
-    eps_ttm = ttm(pit, "eps", now)
-    pe_now = _ratio(close_paise, eps_ttm)
+    pat_ttm = ttm(pit, "pat", now)
+    pe_now = _ratio(mcap, pat_ttm)
     history: list[float] = []
-    for month_end, close in month_end_closes[-60:]:
-        e = ttm(pit, "eps", cutoff(month_end))
-        if e and e > 0:
-            history.append(close / e)
+    if shares_now:
+        for month_end, close in month_end_closes[-60:]:
+            p = ttm(pit, "pat", cutoff(month_end))
+            if p and p > 0:
+                history.append(close * shares_now / p)
     if pe_now is not None and len(history) >= 24:
         out["pe_vs_median"] = pe_now / statistics.median(history)
     debt = pit.latest("total_debt", "FY", now)
@@ -267,7 +289,10 @@ def fundamental_factors(
     if ebit:
         interest = pit.at_period("interest", "FY", ebit[0], now)
         if interest is not None:
-            out["interest_cover"] = 100.0 if interest <= 0 else min(ebit[1] / interest, 100.0)
+            if interest <= 0:  # no interest: best if profitable, worst if not
+                out["interest_cover"] = 100.0 if ebit[1] > 0 else 0.0
+            else:
+                out["interest_cover"] = min(ebit[1] / interest, 100.0)
     if cfo and pat and pat[0] == cfo[0]:
         out["cfo_pat"] = _ratio(cfo[1], pat[1])
     for key, fld in (
@@ -283,10 +308,16 @@ def fundamental_factors(
 
     # Growth
     out["revenue_cagr_3y"] = _cagr(pit.series("revenue", "FY", now))
-    out["eps_cagr_3y"] = _cagr(pit.series("eps", "FY", now))
-    rev_now, rev_prev = ttm(pit, "revenue", now), ttm(pit, "revenue", now, offset=4)
-    if rev_now is not None and rev_prev and rev_prev > 0:
-        out["revenue_yoy_ttm"] = (rev_now / rev_prev - 1) * 100
+    eps_fy = pit.series("eps", "FY", now)
+    if eps_fy:  # as-reported EPS, brought into current share terms
+        out["eps_cagr_3y"] = _cagr([(d, v / share_factor_after(actions, d)) for d, v in eps_fy])
+    else:  # no EPS from the source: profit CAGR as the proxy (ignores dilution)
+        out["eps_cagr_3y"] = _cagr(pit.series("pat", "FY", now))
+    eight = consecutive_quarters(pit.series("revenue", "Q", now), 8)
+    if eight:
+        rev_prev, rev_now = sum(eight[:4]), sum(eight[4:])
+        if rev_prev > 0:
+            out["revenue_yoy_ttm"] = (rev_now / rev_prev - 1) * 100
 
     # Risk and ownership
     pledge = pit.latest("promoter_pledge_pct", "Q", now)
@@ -351,6 +382,12 @@ def compute_screen(
     month_ends = load_month_end_closes(conn, as_of)
     funds = load_fundamentals(conn, as_of, fields)
     governance = governance_values(conn, as_of)
+    share_actions: dict[str, list[tuple[date, float]]] = defaultdict(list)
+    for isin, ex_date, before, after in conn.execute(
+        "SELECT isin, ex_date, shares_before, shares_after FROM corporate_actions "
+        "WHERE action_type IN ('SPLIT', 'BONUS') ORDER BY ex_date"
+    ):
+        share_actions[isin].append((ex_date, after / before))
     gate_start = as_of - timedelta(days=GATE_LOOKBACK_DAYS)
 
     stocks: list[StockInput] = []
@@ -367,6 +404,7 @@ def compute_screen(
             as_of=as_of,
             close_paise=close,
             month_end_closes=month_ends.get(isin, []),
+            share_actions=share_actions.get(isin),
         )
         vals.update(fvals)
         if isin in governance:

@@ -171,13 +171,22 @@ def total_return_index(
                         cash /= s.share_factor  # pre-split cash on a post-split price
             by_day_cash[a.ex_date] = by_day_cash.get(a.ex_date, Decimal(0)) + cash
 
+    # An action applies on the first trading day on or after its ex-date, so an
+    # ex-date on a non-trading day is not lost.
     out: list[tuple[date, Decimal]] = []
     level = base
-    prev: int | None = None
+    prev: tuple[date, int] | None = None
     for day, close in closes:
         if prev is not None:
-            factor = Decimal(1) if prices_split_adjusted else by_day_factor.get(day, Decimal(1))
-            level *= (factor * Decimal(close) + by_day_cash.get(day, Decimal(0))) / Decimal(prev)
+            prev_day, prev_close = prev
+            factor, cash = Decimal(1), Decimal(0)
+            for ex, f in by_day_factor.items():
+                if prev_day < ex <= day and not prices_split_adjusted:
+                    factor *= f
+            for ex, c in by_day_cash.items():
+                if prev_day < ex <= day:
+                    cash += c
+            level *= (factor * Decimal(close) + cash) / Decimal(prev_close)
         out.append((day, level))
-        prev = close
+        prev = (day, close)
     return out

@@ -63,16 +63,76 @@ def test_restatement_applies_only_from_its_available_date() -> None:
     assert pit.latest("roe_input", "FY", cutoff(date(2026, 12, 2))) == (pe, 12.0)
 
 
-def test_pe_vs_own_median_uses_month_end_history() -> None:
+def _pat_pit(shares: float = 1_000.0) -> PitFundamentals:
     pit = PitFundamentals()
     for qe in quarter_ends(AS_OF, 24):
-        pit.add("eps", "Q", qe, _at(qe + timedelta(days=40)), 1000.0)  # TTM EPS Rs 40
-    month_ends = [(date(2024, m, 28), 40_000.0) for m in range(1, 13)]
-    month_ends += [(date(2025, m, 28), 40_000.0) for m in range(1, 13)]  # P/E 10 history
-    out, _, _ = fundamental_factors(
-        pit, as_of=AS_OF, close_paise=80_000.0, month_end_closes=month_ends
+        pit.add("pat", "Q", qe, _at(qe + timedelta(days=40)), 10_000.0)  # TTM PAT 40,000 paise
+    pit.add("shares_outstanding", "FY", date(2026, 3, 31), _at(date(2026, 5, 1)), shares)
+    return pit
+
+
+def test_pe_vs_own_median_uses_month_end_history() -> None:
+    month_ends = [(date(2024, m, 28), 400.0) for m in range(1, 13)]
+    month_ends += [(date(2025, m, 28), 400.0) for m in range(1, 13)]  # P/E 10 history
+    out, mcap, _ = fundamental_factors(
+        _pat_pit(), as_of=AS_OF, close_paise=800.0, month_end_closes=month_ends
     )
+    assert mcap == 800_000  # 800 paise x 1,000 shares
     assert out["pe_vs_median"] == pytest.approx(2.0)  # P/E 20 today vs median 10
+
+
+def test_bonus_after_the_share_count_scales_market_cap() -> None:
+    # Shares reported for FY26 (Mar 2026); a 1:1 bonus goes ex on 15 Sep 2026, and the
+    # broker's closes are already halved for it. Market cap must not halve.
+    bonus = [(date(2026, 9, 15), 2.0)]
+    _, plain, _ = fundamental_factors(
+        _pat_pit(), as_of=AS_OF, close_paise=500.0, month_end_closes=[]
+    )
+    _, scaled, _ = fundamental_factors(
+        _pat_pit(), as_of=AS_OF, close_paise=500.0, month_end_closes=[], share_actions=bonus
+    )
+    assert (plain, scaled) == (500_000, 1_000_000)
+    old = [(date(2025, 9, 15), 2.0)]  # before the share count's period: already included
+    _, same, _ = fundamental_factors(
+        _pat_pit(), as_of=AS_OF, close_paise=500.0, month_end_closes=[], share_actions=old
+    )
+    assert same == 500_000
+
+
+def test_eps_cagr_adjusts_for_bonus_and_revenue_yoy_needs_8_consecutive_quarters() -> None:
+    pit = _pat_pit()
+    for y, eps in ((2023, 1000.0), (2026, 600.0)):  # 1:1 bonus in Sep 2024 halves EPS
+        pit.add("eps", "FY", date(y, 3, 31), _at(date(y, 5, 1)), eps)
+    out, _, _ = fundamental_factors(
+        pit,
+        as_of=AS_OF,
+        close_paise=500.0,
+        month_end_closes=[],
+        share_actions=[(date(2024, 9, 1), 2.0)],
+    )
+    assert out["eps_cagr_3y"] == pytest.approx(((600 / 500) ** (1 / 3) - 1) * 100)
+    gap = PitFundamentals()
+    for k, qe in enumerate(quarter_ends(AS_OF, 9)):
+        if k != 4:  # one missing quarter in the middle
+            gap.add("revenue", "Q", qe, _at(qe + timedelta(days=40)), 100.0 + k)
+    out, _, _ = fundamental_factors(gap, as_of=AS_OF, close_paise=None, month_end_closes=[])
+    assert "revenue_yoy_ttm" not in out
+
+
+def test_interest_cover_for_debt_free_loss_maker_is_worst() -> None:
+    pit = PitFundamentals()
+    fy = date(2026, 3, 31)
+    pit.add("ebit", "FY", fy, _at(date(2026, 5, 1)), -50.0)
+    pit.add("interest", "FY", fy, _at(date(2026, 5, 1)), 0.0)
+    out, _, _ = fundamental_factors(pit, as_of=AS_OF, close_paise=None, month_end_closes=[])
+    assert out["interest_cover"] == 0.0
+
+
+def test_row_public_exactly_at_the_cutoff_is_not_used() -> None:
+    pit = PitFundamentals()
+    pit.add("x", "FY", date(2026, 3, 31), cutoff(AS_OF), 1.0)
+    assert pit.latest("x", "FY", cutoff(AS_OF)) is None
+    assert pit.latest("x", "FY", cutoff(AS_OF + timedelta(days=1))) is not None
 
 
 def test_price_factors_on_a_known_series() -> None:

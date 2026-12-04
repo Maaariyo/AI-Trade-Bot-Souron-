@@ -215,7 +215,12 @@ def price_targets(conn: psycopg.Connection[TupleRow], *, as_of: date) -> list[Ta
 
 
 def upsert_candles(
-    conn: psycopg.Connection[TupleRow], isin: str, exchange: str, candles: Iterable[Candle]
+    conn: psycopg.Connection[TupleRow],
+    isin: str,
+    exchange: str,
+    candles: Iterable[Candle],
+    *,
+    source: str = SOURCE,
 ) -> int:
     params = [
         (
@@ -228,7 +233,7 @@ def upsert_candles(
             c.close_paise,
             c.volume,
             c.estimated_value_paise,
-            SOURCE,
+            source,
         )
         for c in candles
     ]
@@ -270,42 +275,33 @@ class IngestResult:
 REBASE_TOLERANCE = 0.002
 
 
-def ingest_daily_prices(
+def ingest_candles(
     conn: psycopg.Connection[TupleRow],
-    client: KiteClient,
     targets: Iterable[Target],
+    fetch_range: Callable[[Target, date, date], list[Candle]],
     *,
     today: date,
     history_years: int,
-    max_days_per_request: int,
-    limiter: RateLimiter,
+    source: str,
+    fatal: tuple[type[BaseException], ...],
+    recoverable: tuple[type[BaseException], ...],
+    result: IngestResult | None = None,
 ) -> IngestResult:
     """Fetch candles from each target's last stored date (or N years back) to today.
 
     Incremental fetches start at the last stored date, so one candle overlaps.
-    Kite rewrites past candles after a split or bonus; if the overlap close no
+    Brokers rewrite past candles after a split or bonus; if the overlap close no
     longer matches, the target's whole history is fetched again and overwritten.
 
-    A Kite TokenException stops the run: the session is gone and every later
-    call would fail. Other per-instrument errors are recorded and skipped.
+    `fatal` errors (an expired session) stop the run; `recoverable` ones are
+    recorded per instrument and skipped.
     """
-    from kiteconnect import exceptions as kex
-
-    result = IngestResult()
+    result = result or IngestResult()
     earliest = years_before(today, history_years)
-
-    def fetch(t: Target, start: date) -> list[Candle]:
-        out: list[Candle] = []
-        for frm, to in date_chunks(start, today, max_days_per_request):
-            limiter.wait()
-            result.requests += 1
-            out += candles_from_kite(client.historical_data(t.instrument_token, frm, to, "day"))
-        return out
-
     for t in targets:
         result.targets += 1
         try:
-            candles = fetch(t, t.last_date or earliest)
+            candles = fetch_range(t, t.last_date or earliest, today)
             if t.last_date and t.last_close_paise:
                 overlap = next((c for c in candles if c.trade_date == t.last_date), None)
                 moved = (
@@ -316,17 +312,53 @@ def ingest_daily_prices(
                 if moved:
                     result.rebased.append(t.isin)
                     log.info("history re-adjusted upstream for %s; re-fetching", t.isin)
-                    candles = fetch(t, earliest)
+                    candles = fetch_range(t, earliest, today)
             valid = [c for c in candles if c.is_valid()]
             result.invalid_candles += len(candles) - len(valid)
             with conn.transaction():
-                result.rows += upsert_candles(conn, t.isin, t.exchange, valid)
-        except kex.TokenException:
+                result.rows += upsert_candles(conn, t.isin, t.exchange, valid, source=source)
+        except fatal:
             raise
-        except (kex.KiteException, ValueError) as exc:
+        except recoverable as exc:
             result.failures[t.isin] = f"{type(exc).__name__}: {exc}"
             log.warning("prices failed for %s: %s", t.isin, exc)
     return result
+
+
+def ingest_daily_prices(
+    conn: psycopg.Connection[TupleRow],
+    client: KiteClient,
+    targets: Iterable[Target],
+    *,
+    today: date,
+    history_years: int,
+    max_days_per_request: int,
+    limiter: RateLimiter,
+) -> IngestResult:
+    """Kite day candles. A Kite TokenException stops the run."""
+    from kiteconnect import exceptions as kex
+
+    result = IngestResult()
+
+    def fetch_range(t: Target, start: date, end: date) -> list[Candle]:
+        out: list[Candle] = []
+        for frm, to in date_chunks(start, end, max_days_per_request):
+            limiter.wait()
+            result.requests += 1
+            out += candles_from_kite(client.historical_data(t.instrument_token, frm, to, "day"))
+        return out
+
+    return ingest_candles(
+        conn,
+        targets,
+        fetch_range,
+        today=today,
+        history_years=history_years,
+        source=SOURCE,
+        fatal=(kex.TokenException,),
+        recoverable=(kex.KiteException, ValueError),
+        result=result,
+    )
 
 
 # --- Index candles ----------------------------------------------------------------

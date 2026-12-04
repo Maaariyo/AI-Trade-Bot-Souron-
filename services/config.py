@@ -40,6 +40,7 @@ class EffortConfig(BaseModel):
 class BudgetConfig(BaseModel):
     """Hard spend caps in US dollars (open decision D4)."""
 
+    per_run_usd: float = Field(default=5.0, gt=0)
     per_day_usd: float = Field(default=25.0, gt=0)
     per_month_usd: float = Field(default=300.0, gt=0)
 
@@ -100,6 +101,13 @@ class KiteConfig(BaseModel):
     ]
 
 
+class UpstoxConfig(BaseModel):
+    """Upstox limits: 50/s, 500/min, 2,000 per 30 min. 1/s stays inside all three."""
+
+    requests_per_second: float = Field(default=1.0, gt=0, le=1.1)
+    statement_type: Literal["consolidated", "standalone"] = "consolidated"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -112,6 +120,9 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     kite_api_key: SecretStr | None = None
     kite_api_secret: SecretStr | None = None
+    upstox_analytics_token: SecretStr | None = None
+    # Decision D1 (free options): Upstox; Kite is the fallback.
+    price_source: Literal["upstox", "kite"] = "upstox"
     mode: Literal["personal", "publish"] = "personal"
     kill_switch: bool = False
 
@@ -119,6 +130,7 @@ class Settings(BaseSettings):
     effort: EffortConfig = EffortConfig()
     budget: BudgetConfig = BudgetConfig()
     kite: KiteConfig = KiteConfig()
+    upstox: UpstoxConfig = UpstoxConfig()
     pricing: PricingConfig = PricingConfig()
     news_feeds: list[str] = []
 

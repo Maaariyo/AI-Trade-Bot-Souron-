@@ -107,6 +107,12 @@ def test_small_industry_falls_back_to_sector_then_universe() -> None:
     assert res["B0"].levels["roe"] == "sector"  # 13 materials stocks
     assert res["C0"].levels["roe"] == "universe"  # 2 leisure stocks
     assert res["A9"].percentiles["roe"] == 100.0  # best cement stock within cement
+    # Glass falls back to the whole Materials sector (10 cement + 3 glass), so the
+    # best glass stock (ROE 12, the highest in the sector) ranks at the top of all 13.
+    assert res["B2"].percentiles["roe"] == 100.0
+    assert res["B0"].percentiles["roe"] == pytest.approx(10 / 12 * 100)  # 11th of 13
+    # Toys fall back to the whole universe of 15, where C1 (ROE 14) is the highest.
+    assert res["C1"].percentiles["roe"] == 100.0
 
 
 def test_coverage_rule_marks_thin_data_unranked() -> None:

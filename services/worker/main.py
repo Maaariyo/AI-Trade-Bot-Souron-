@@ -13,7 +13,10 @@ from services.config import get_settings
 from services.db import connect
 from services.factors.compute import run_screen
 from services.ingest.kite_auth import make_client
+from services.ingest.upstox import make_upstox_client
+from services.ingest.upstox_ingest import fundamentals_targets, ingest_upstox_fundamentals
 from services.money import ist_date
+from services.worker.locks import PRICES_LOCK, hold_lock
 from services.worker.prices_job import SCHEDULE_HOURS_MINUTES, run_prices
 from services.worker.runs import finish_run, start_run
 
@@ -60,9 +63,11 @@ def screen() -> None:
     try:
         with connect() as conn:
             conn.autocommit = True
-            run_id = start_run(conn, "screen", at=now)
+            with hold_lock(conn, PRICES_LOCK):  # never screen half-written prices
+                run_id = start_run(conn, "screen", at=now)
             try:
-                run = run_screen(conn, ist_date(now))
+                with hold_lock(conn, PRICES_LOCK):
+                    run = run_screen(conn, ist_date(now))
             except Exception as exc:
                 finish_run(conn, run_id, "failed", f"{type(exc).__name__}: {exc}")
                 raise
@@ -70,6 +75,36 @@ def screen() -> None:
         log.info("screen run %s done", run.id)
     except Exception:
         log.exception("screen job crashed")
+
+
+def fundamentals() -> None:
+    """Weekly Upstox fundamentals for stocks passing the price gates (Saturday 07:30 IST)."""
+    now = datetime.now(UTC)
+    settings = get_settings()
+    if settings.price_source != "upstox":
+        return
+    try:
+        with connect() as conn:
+            conn.autocommit = True
+            run_id = start_run(conn, "fundamentals", at=now)
+            try:
+                client = make_upstox_client(settings)
+                isins = fundamentals_targets(conn, as_of=ist_date(now), all_active=False)
+                res = ingest_upstox_fundamentals(
+                    conn, client, isins, statement_type=settings.upstox.statement_type
+                )
+            except Exception as exc:
+                finish_run(conn, run_id, "failed", f"{type(exc).__name__}: {exc}")
+                raise
+            finish_run(
+                conn,
+                run_id,
+                "succeeded",
+                f"{res.stocks} stocks, {res.rows} rows, {res.actions} actions, "
+                f"{len(res.failures)} failures",
+            )
+    except Exception:
+        log.exception("fundamentals job crashed")
 
 
 def build_scheduler() -> BlockingScheduler:
@@ -100,6 +135,16 @@ def build_scheduler() -> BlockingScheduler:
         hour=23,
         minute=30,
         id="screen-2330",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        fundamentals,
+        "cron",
+        day_of_week="sat",
+        hour=7,
+        minute=30,
+        id="fundamentals-sat-0730",
         max_instances=1,
         coalesce=True,
     )

@@ -7,8 +7,13 @@ max_uses, the calc client tool, and prompt caching on the data pack. Before
 every call the budget caps are checked against a worst-case estimate. Every
 call, calc evaluation and final output is written to append-only audit tables.
 
-Loop: `tool_use` runs calc and continues; `pause_turn` resends the paused turn;
-`refusal` and `max_tokens` stop the agent. The final JSON is parsed, checked
+Round 1 (Phase 4) runs all seven agents at the same time, blind: each sees only the
+data pack. A lock-guarded reservation keeps concurrent calls inside the budget caps:
+every call checks the caps against what the run has spent plus the estimates of calls
+still in flight. The Deep Reasoner also gets the valuation tools (tools/dcf.py).
+
+Loop: `tool_use` runs calc (or a valuation tool) and continues; `pause_turn` resends
+the paused turn; `refusal` and `max_tokens` stop the agent. The final JSON is parsed, checked
 against the schema and the validator; a failure is sent back once with the
 errors, then the output is marked INVALID.
 
@@ -24,7 +29,10 @@ import hashlib
 import io
 import json
 import re
+import threading
+import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -41,6 +49,7 @@ from pydantic import ValidationError
 from services.config import Settings
 from services.council.datapack import DataPack, build_pack, store_pack
 from services.council.schemas import AgentId, AgentOpinion, OpinionOut, output_schema
+from services.council.tools import dcf
 from services.council.tools.calc import TOOL_DEFINITION, TOOL_NAME, Calculator
 from services.council.validator import PackIndex, Sources, validate
 from services.llm.costs import BudgetExceeded, Usage, check_budget, cost_usd, record_usage
@@ -58,8 +67,25 @@ class MessagesAPI(Protocol):
     def create(self, **kwargs: Any) -> Any: ...
 
 
+COUNCIL: tuple[AgentId, ...] = (
+    "risk_on",
+    "capital_preserver",
+    "deep_reasoner",
+    "news_catalyst",
+    "company_peers",
+    "industry_macro",
+    "management_governance",
+)
+VALUATION_AGENTS = ("deep_reasoner",)
+
+
 def prompt_text(agent_id: str) -> str:
-    return (AGENTS_DIR / f"{agent_id}.md").read_text(encoding="utf-8")
+    """The system prompt. Council agents share the evidence and output rules in _rules.md;
+    the logged hash covers the composed text."""
+    text = (AGENTS_DIR / f"{agent_id}.md").read_text(encoding="utf-8").rstrip()
+    if agent_id in COUNCIL:
+        text += "\n\n" + (AGENTS_DIR / "_rules.md").read_text(encoding="utf-8").rstrip()
+    return text + "\n"
 
 
 def sha256(text: str) -> str:
@@ -213,6 +239,8 @@ def usage_of(response: Any) -> Usage:
         cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
         web_search_requests=getattr(stu, "web_search_requests", 0) or 0,
         web_fetch_requests=getattr(stu, "web_fetch_requests", 0) or 0,
+        thinking_tokens=getattr(getattr(u, "output_tokens_details", None), "thinking_tokens", 0)
+        or 0,
     )
 
 
@@ -231,6 +259,26 @@ class RunContext:
     fetch_domains: list[str]
     now: Callable[[], datetime]
     spent_usd: Decimal = Decimal(0)
+    reserved_usd: Decimal = Decimal(0)  # estimates of calls in flight
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def reserve(self, estimate: Decimal) -> None:
+        """Check the caps counting calls in flight, then hold the estimate until the call
+        returns. Raises BudgetExceeded."""
+        with self.lock:
+            check_budget(
+                self.conn,
+                self.settings,
+                estimate + self.reserved_usd,
+                now=self.now(),
+                run_spent_usd=self.spent_usd,
+            )
+            self.reserved_usd += estimate
+
+    def settle(self, estimate: Decimal, cost: Decimal) -> None:
+        with self.lock:
+            self.reserved_usd -= estimate
+            self.spent_usd += cost
 
 
 @dataclass
@@ -245,6 +293,8 @@ class AgentResult:
     models_served: list[str]
     calls: int
     mode: str
+    elapsed_s: float = 0.0
+    usage: Usage = field(default_factory=Usage)
 
 
 class _Stop(Exception):
@@ -269,12 +319,26 @@ class _Agent:
     schema: dict[str, Any]
     web: list[dict[str, Any]]
     calc: Calculator
+    valuation: dcf.DcfTools | None = None
+    max_tokens: int = 16_000
     sources: Sources = field(default_factory=Sources)
     attempt: int = 1
     seq: int = 0
     continuations: int = 0
     cost: Decimal = Decimal(0)
     served: list[str] = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+
+    @property
+    def client_tools(self) -> list[dict[str, Any]]:
+        return [TOOL_DEFINITION, *(dcf.TOOL_DEFINITIONS if self.valuation is not None else [])]
+
+    @property
+    def results(self) -> dict[str, float | tuple[float, ...]]:
+        out: dict[str, float | tuple[float, ...]] = dict(self.calc.results)
+        if self.valuation is not None:
+            out.update(self.valuation.results)
+        return out
 
     @property
     def prompt_sha(self) -> str:
@@ -329,7 +393,13 @@ class _Agent:
         return dumped
 
     def _record_call(
-        self, params: dict[str, Any], response: Any, usage: Usage, cost: Decimal, error: str | None
+        self,
+        params: dict[str, Any],
+        response: Any,
+        usage: Usage,
+        cost: Decimal,
+        error: str | None,
+        latency_ms: int | None = None,
     ) -> None:
         ctx = self.ctx
         ctx.conn.execute(
@@ -337,9 +407,10 @@ class _Agent:
             INSERT INTO council_calls (run_id, agent_id, round, attempt, seq, prompt_sha256,
                 schema_sha256, model_requested, model_served, effort, tools, request_messages,
                 response, stop_reason, error, input_tokens, output_tokens, cache_read_tokens,
-                cache_write_tokens, web_search_requests, web_fetch_requests, cost_usd, at)
+                cache_write_tokens, web_search_requests, web_fetch_requests, cost_usd, at,
+                thinking_tokens, latency_ms)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s)
+                %s, %s, %s, %s, %s, %s)
             """,
             (
                 ctx.run_id,
@@ -365,6 +436,8 @@ class _Agent:
                 usage.web_fetch_requests,
                 cost,
                 ctx.now(),
+                usage.thinking_tokens,
+                latency_ms,
             ),
         )
 
@@ -381,7 +454,7 @@ class _Agent:
             output_config["format"] = {"type": "json_schema", "schema": self.schema}
         params: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": council.max_tokens,
+            "max_tokens": self.max_tokens,
             "system": [{"type": "text", "text": self.prompt}],
             "messages": messages,
             "tools": tools,
@@ -399,42 +472,46 @@ class _Agent:
                 f"at {ceiling} (CLAUDE.md)",
             )
         try:
-            check_budget(
-                ctx.conn, ctx.settings, estimate, now=ctx.now(), run_spent_usd=ctx.spent_usd
-            )
+            ctx.reserve(estimate)
         except BudgetExceeded as e:
             raise _Stop("BUDGET", str(e)) from None
+        cost = Decimal(0)
+        started = time.monotonic()
         try:
-            response = ctx.api.create(**params)
-        except anthropic.BadRequestError as e:
-            self._record_call(params, None, Usage(), Decimal(0), str(e))
-            if (
-                "citation" in str(e).lower()
-                and with_schema
-                and any(t.get("name") == "web_search" for t in tools)
-            ):
-                raise _SplitNeeded from None
-            raise _Stop("FAILED", f"API refused the request: {e}") from None
-        except anthropic.APIError as e:
-            self._record_call(params, None, Usage(), Decimal(0), str(e))
-            raise _Stop("FAILED", f"API error: {e}") from None
-        usage = usage_of(response)
-        served = getattr(response, "model", None) or self.model
-        cost = record_usage(
-            ctx.conn,
-            ctx.settings,
-            purpose=f"council:{self.agent_id}",
-            request_ref=f"run{ctx.run_id}-{self.agent_id}-r{self.round_no}-{self.seq}",
-            model_requested=self.model,
-            model_served=served,
-            usage=usage,
-            batch=False,
-            at=ctx.now(),
-        )
+            try:
+                response = ctx.api.create(**params)
+            except anthropic.BadRequestError as e:
+                self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started))
+                if (
+                    "citation" in str(e).lower()
+                    and with_schema
+                    and any(t.get("name") == "web_search" for t in tools)
+                ):
+                    raise _SplitNeeded from None
+                raise _Stop("FAILED", f"API refused the request: {e}") from None
+            except anthropic.APIError as e:
+                self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started))
+                raise _Stop("FAILED", f"API error: {e}") from None
+            latency = _ms(started)
+            usage = usage_of(response)
+            served = getattr(response, "model", None) or self.model
+            cost = record_usage(
+                ctx.conn,
+                ctx.settings,
+                purpose=f"council:{self.agent_id}",
+                request_ref=f"run{ctx.run_id}-{self.agent_id}-r{self.round_no}-{self.seq}",
+                model_requested=self.model,
+                model_served=served,
+                usage=usage,
+                batch=False,
+                at=ctx.now(),
+            )
+        finally:
+            ctx.settle(estimate, cost)
         self.cost += cost
-        ctx.spent_usd += cost
         self.served.append(served)
-        self._record_call(params, response, usage, cost, None)
+        self.usage += usage
+        self._record_call(params, response, usage, cost, None, latency)
         collect_sources(jsonable(list(response.content)), self.sources)
         return response
 
@@ -467,42 +544,73 @@ class _Agent:
         for block in jsonable(list(content)):
             if block.get("type") != "tool_use":
                 continue
-            expression = (block.get("input") or {}).get("expression")
-            if block.get("name") != TOOL_NAME or not isinstance(expression, str):
-                results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block["id"],
-                        "is_error": True,
-                        "content": "unknown tool or bad input",
-                    }
-                )
-                continue
-            record = self.calc.evaluate(expression)
-            self.ctx.conn.execute(
-                "INSERT INTO council_calc_calls (run_id, agent_id, round, calc_id, expression, "
-                "inputs, value, error, at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (
-                    self.ctx.run_id,
-                    self.agent_id,
-                    self.round_no,
+            name, request = block.get("name"), block.get("input")
+            if not isinstance(request, dict):
+                request = {}
+            if name == TOOL_NAME and isinstance(request.get("expression"), str):
+                record = self.calc.evaluate(request["expression"])
+                self._log_tool(
+                    TOOL_NAME,
                     record.id,
                     record.expression,
-                    Jsonb(record.inputs),
+                    record.inputs,
                     record.value,
+                    None,
                     record.error,
-                    self.ctx.now(),
-                ),
-            )
+                )
+                text, error = record.tool_result(), record.error
+            elif self.valuation is not None and name in dcf.TOOL_NAMES:
+                v = self.valuation.run(str(name), request)
+                self._log_tool(
+                    str(name),
+                    v.id,
+                    json.dumps(request, sort_keys=True),
+                    {**v.facts, **v.assumptions},
+                    v.headline,
+                    v.outputs,
+                    v.error,
+                )
+                text, error = v.tool_result(), v.error
+            else:
+                text, error = "unknown tool or bad input", "unknown tool"
             result: dict[str, Any] = {
                 "type": "tool_result",
                 "tool_use_id": block["id"],
-                "content": record.tool_result(),
+                "content": text,
             }
-            if record.error is not None:
+            if error is not None:
                 result["is_error"] = True
             results.append(result)
         return results
+
+    def _log_tool(
+        self,
+        tool: str,
+        result_id: str | None,
+        expression: str,
+        inputs: dict[str, float],
+        value: float | None,
+        outputs: dict[str, float] | None,
+        error: str | None,
+    ) -> None:
+        self.ctx.conn.execute(
+            "INSERT INTO council_calc_calls (run_id, agent_id, round, calc_id, expression, "
+            "inputs, value, error, at, tool, outputs) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                self.ctx.run_id,
+                self.agent_id,
+                self.round_no,
+                result_id,
+                expression,
+                Jsonb(inputs),
+                value,
+                error,
+                self.ctx.now(),
+                tool,
+                Jsonb(outputs) if outputs is not None else None,
+            ),
+        )
 
     def check(self, response: Any) -> tuple[OpinionOut | None, list[str], str]:
         text = final_text(jsonable(list(response.content)))
@@ -512,7 +620,7 @@ class _Agent:
                 out,
                 agent_id=self.agent_id,
                 pack=self.ctx.index,
-                calcs=self.calc.results,
+                calcs=self.results,
                 sources=self.sources,
             ).errors
         return out, errors, text
@@ -554,7 +662,7 @@ def _run_combined(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
             ],
         }
     ]
-    return _final_loop(agent, messages, [*agent.web, TOOL_DEFINITION])
+    return _final_loop(agent, messages, [*agent.web, *agent.client_tools])
 
 
 def _run_split(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
@@ -569,7 +677,11 @@ def _run_split(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
     ]
     notes = final_text(
         jsonable(
-            list(agent.converse(research, [*agent.web, TOOL_DEFINITION], with_schema=False).content)
+            list(
+                agent.converse(
+                    research, [*agent.web, *agent.client_tools], with_schema=False
+                ).content
+            )
         )
     )
     retrieved = "\n".join(f"- {u}" for u in agent.sources.texts) or "- none"
@@ -584,13 +696,14 @@ def _run_split(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
                         f"{agent.task()}\n\n"
                         f"Your research notes from the previous step:\n{notes}\n\n"
                         f"Pages you retrieved (cite these URLs as evidence):\n{retrieved}\n\n"
-                        "Calc ids from the research step stay valid. Return your opinion as JSON."
+                        "Calc and dcf ids from the research step stay valid. Return your "
+                        "opinion as JSON."
                     ),
                 },
             ],
         }
     ]
-    return _final_loop(agent, messages, [TOOL_DEFINITION])
+    return _final_loop(agent, messages, agent.client_tools)
 
 
 def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentResult:
@@ -606,7 +719,10 @@ def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentRes
         schema=output_schema(agent_id, round_no),
         web=web_tools(settings, agent_id, model, ctx.search_domains, ctx.fetch_domains),
         calc=Calculator(dict(ctx.index.numbers)),
+        valuation=dcf.DcfTools(dict(ctx.index.numbers)) if agent_id in VALUATION_AGENTS else None,
+        max_tokens=settings.council.max_tokens_for(agent_id),
     )
+    started = time.monotonic()
     mode = settings.council.call_mode if agent.web else "auto"
     out: OpinionOut | None = None
     raw = ""
@@ -636,8 +752,8 @@ def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentRes
         """
         INSERT INTO agent_outputs (run_id, agent_id, round, status, opinion, raw_output,
             validation_errors, attempts, prompt_sha256, model_requested, models_served,
-            cost_usd, at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            cost_usd, at, elapsed_ms)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             ctx.run_id,
@@ -653,6 +769,7 @@ def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentRes
             sorted(set(agent.served)),
             agent.cost,
             ctx.now(),
+            _ms(started),
         ),
     )
     return AgentResult(
@@ -666,7 +783,13 @@ def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentRes
         sorted(set(agent.served)),
         agent.seq,
         mode,
+        round(time.monotonic() - started, 3),
+        agent.usage,
     )
+
+
+def _ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
 
 
 @dataclass
@@ -707,9 +830,15 @@ def run_council(
     *,
     now: Callable[[], datetime],
 ) -> CouncilRun:
-    """Round 1 for the given agents, one after another (Phase 4 runs them in parallel)."""
+    """Round 1, blind: every agent sees only the data pack. Agents run in parallel
+    (`council.parallel_agents`); results come back in the order asked for."""
     run_id, pack = start_run(conn, settings, isin, as_of, agents, now=now())
     ir_row = conn.execute("SELECT ir_domain FROM securities WHERE isin = %s", (isin,)).fetchone()
     search, fetch = domains_for(settings, ir_row[0] if ir_row else None, pack)
     ctx = RunContext(conn, settings, api, run_id, pack, pack.index(), search, fetch, now)
-    return CouncilRun(run_id, pack, [run_agent(ctx, a) for a in agents])
+    workers = min(settings.council.parallel_agents, len(agents)) or 1
+    if workers == 1:
+        return CouncilRun(run_id, pack, [run_agent(ctx, a) for a in agents])
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="council") as pool:
+        futures = [pool.submit(run_agent, ctx, a) for a in agents]
+    return CouncilRun(run_id, pack, [f.result() for f in futures])

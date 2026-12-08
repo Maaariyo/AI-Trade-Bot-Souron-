@@ -189,15 +189,22 @@ class CouncilConfig(BaseModel):
     fallback_models: list[str] = ["claude-opus-5-5", "claude-sonnet-5-5"]
     fallback_beta: str = "server-side-fallback-2026-07-01"
     max_tokens: int = Field(default=16_000, gt=0)
+    # A hard cap on thinking plus response; the Deep Reasoner thinks at high effort.
+    max_tokens_by_agent: dict[str, int] = {"deep_reasoner": 32_000}
     prompt_token_ceiling: dict[str, int] = {"claude-haiku-5-5": 100_000}
     max_calls_per_agent: int = Field(default=12, gt=0)
     max_continuations: int = Field(default=5, ge=0)
     # "auto": one call with tools and structured output; if the API refuses that
     # combination, research and formatting run as two calls. "split": always two.
     call_mode: Literal["auto", "split"] = "auto"
+    # Round 1 agents run at the same time, blind; 1 runs them one after another.
+    parallel_agents: int = Field(default=7, ge=1, le=7)
 
     def tier(self, agent_id: str) -> Tier:
         return self.tiers[self.setup][agent_id]
+
+    def max_tokens_for(self, agent_id: str) -> int:
+        return self.max_tokens_by_agent.get(agent_id, self.max_tokens)
 
 
 class KiteConfig(BaseModel):

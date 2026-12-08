@@ -150,17 +150,22 @@ make ingest ARGS="news"
 
 Only headlines and links are stored.
 
-## 8. Council (Phase 3)
+## 8. Council (Phases 3–4)
 
-The council reads only what is in the database. Load prices, fundamentals and guidance first, and run `make screen` for the as-of date.
+The council reads only what is in the database. Load prices, fundamentals and guidance first, and run `make screen` for the as-of date: peers, industry aggregates and base rates in the pack all come from the screen.
 
 ```bash
 make council ARGS="pack --isin INE002A01018"                  # free: pack hash, size, scorecard summary
 make council ARGS="pack --isin INE002A01018 --json"           # the whole pack
 make council ARGS="ir-domain --isin INE002A01018 --domain ir.example.com"   # add the IR site to the allowlist
 make council ARGS="probe-tools"                               # once: which web tool versions each model accepts
-make council ISIN=INE002A01018                                # one paid run; prints the opinion and the disclaimer
+make council ISIN=INE002A01018                                # one paid Round 1 run: all 7 agents in parallel
+make council ARGS="run --isin INE002A01018 --agent deep_reasoner"   # one agent only (repeat --agent to pick more)
+make council ARGS="eval"                                      # says what the eval runs and stops: no spend
+make council ARGS="eval --yes"                                # Phase 4 eval: 10 fixed stocks x 7 agents (paid)
 ```
+
+The eval stocks are in `services/council/eval_stocks.yaml`, by NSE symbol. A symbol with no single ACTIVE security is reported, not guessed. The report goes to `docs/eval/round1-<as_of>.md`. It has per-agent tokens (thinking included), searches, cost, time and served model, a score matrix, and 20 sampled outputs to tick for the lens check. The eval stops after the first stock on which an agent hits a budget cap. On the Standard setup the v1 assumptions put Round 1 at about $0.30 a stock (roughly $0.14 for the Deep Reasoner, $0.14 of searches, a few cents of Haiku tokens), so about $3 for the 10 stocks. Heavy Deep Reasoner thinking could double that; the eval measures the real figure.
 
 Budget caps (`BUDGET__*`) are checked before every call. `KILL_SWITCH=true` stops every LLM call. `COUNCIL__SETUP` sets the model mix: `premium`, `standard` (the default, with Management on Haiku) or `lean`.
 

@@ -30,10 +30,14 @@ class Usage:
     cache_write_tokens: int = 0
     web_search_requests: int = 0
     web_fetch_requests: int = 0
+    thinking_tokens: int = 0  # part of output_tokens; reported for measurement, not billed twice
 
     @property
     def prompt_tokens(self) -> int:
         return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    def __add__(self, other: "Usage") -> "Usage":
+        return Usage(*(getattr(self, f) + getattr(other, f) for f in self.__dataclass_fields__))
 
 
 def cost_usd(settings: Settings, model: str, usage: Usage, *, batch: bool) -> Decimal:

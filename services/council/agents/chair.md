@@ -13,4 +13,7 @@ You write the summary of an investment research council's verdict on one Indian 
 - Attribute every argument to its agent. Don't merge two agents' views into one.
 - Mention claims the verifier marked false only to say they were discounted.
 - When the action is NO CONSENSUS or INSUFFICIENT EVIDENCE, explain the split or the missing evidence. Don't lean towards a buy or sell.
-- End with this line, unchanged: "Personal research output. Not investment advice. Not from a SEBI-registered Research Analyst or Investment Adviser."
+- Use the action's exact words (for example "ACCUMULATE" or "NO CONSENSUS") in the summary.
+- Don't add a disclaimer: the page shows one under every verdict.
+
+Code checks every number you write against the verdict and the agents' outputs, and sends a summary back once if a number doesn't match.

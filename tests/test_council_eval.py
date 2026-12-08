@@ -15,7 +15,6 @@ from services.config import Settings
 from services.council import __main__ as cli
 from services.council.agent import COUNCIL
 from services.council.eval import (
-    DISCLAIMER,
     EVAL_STOCKS_PATH,
     lens_sample,
     load_symbols,
@@ -24,6 +23,7 @@ from services.council.eval import (
     run_eval,
     summarise,
 )
+from services.council.schemas import DISCLAIMER
 from services.factors.compute import run_screen
 from tests.fake_claude import SCORES, SONNET, Router, Step, round1_scripts
 from tests.synthetic import AS_OF, seed_market

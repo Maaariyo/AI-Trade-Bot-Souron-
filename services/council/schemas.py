@@ -29,6 +29,20 @@ ANALYSTS: tuple[AgentId, ...] = (
     "management_governance",
 )
 ADVOCATES: tuple[AgentId, ...] = ("risk_on", "capital_preserver")
+# CLAUDE.md rule 9: every verdict view shows this, word for word.
+DISCLAIMER = (
+    "Personal research output. Not investment advice. Not from a SEBI-registered "
+    "Research Analyst or Investment Adviser."
+)
+AGENT_NAMES: dict[str, str] = {
+    "risk_on": "Risk-On Advocate",
+    "capital_preserver": "Capital Preserver",
+    "deep_reasoner": "Deep Reasoner",
+    "news_catalyst": "News & Catalyst",
+    "company_peers": "Company & Peers",
+    "industry_macro": "Industry & Macro",
+    "management_governance": "Management & Governance",
+}
 
 Stance = Literal["BUY", "ACCUMULATE", "HOLD", "REDUCE", "AVOID"]
 Action = Literal[
@@ -89,10 +103,12 @@ class Scenario(_Strict):
 
 
 class Rebuttal(_Strict):
-    """Round 2: an attack on one peer claim, peers anonymised as A to F."""
+    """Rounds 2 and 3: an attack on one peer's Round 1 key point, peers anonymised as A to
+    F. The point is referenced by number, so code knows exactly which claim was attacked
+    and no unchecked restatement of it is stored."""
 
     target: PeerLabel
-    claim: str
+    point: int = Field(ge=1, le=MAX_KEY_POINTS)
     rebuttal: str
     evidence: list[Evidence]
 
@@ -218,7 +234,10 @@ def output_schema(agent_id: AgentId, round_no: int) -> dict[str, Any]:
             "items": _obj(
                 {
                     "target": {"type": "string", "enum": list(PeerLabel.__args__)},  # type: ignore[attr-defined]
-                    "claim": _STR,
+                    "point": {
+                        "type": "integer",
+                        "description": "The number of the peer's Round 1 key point",
+                    },
                     "rebuttal": _STR,
                     "evidence": {"type": "array", "items": EVIDENCE_SCHEMA},
                 }
@@ -226,3 +245,56 @@ def output_schema(agent_id: AgentId, round_no: int) -> dict[str, Any]:
         }
         props["score_change_reason"] = _STR
     return _obj(props)
+
+
+# --- Verifier and Chair (Phase 5) ------------------------------------------------------------
+
+ClaimLabel = Literal["verified", "unverified", "false"]
+CLAIM_LABELS: tuple[ClaimLabel, ...] = ("verified", "unverified", "false")
+CHAIR_SUMMARY_WORDS, CHAIR_DISSENT_WORDS = 150, 80
+
+
+class LabelOut(_Strict):
+    id: str
+    label: ClaimLabel
+    reason: str
+
+
+class VerifierOut(_Strict):
+    labels: list[LabelOut]
+
+
+class ChairOut(_Strict):
+    summary: str
+    dissent_note: str
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_words(cls, v: str) -> str:
+        if len(v.split()) > CHAIR_SUMMARY_WORDS:
+            raise ValueError(f"summary is over {CHAIR_SUMMARY_WORDS} words")
+        return v
+
+    @field_validator("dissent_note")
+    @classmethod
+    def _dissent_words(cls, v: str) -> str:
+        if len(v.split()) > CHAIR_DISSENT_WORDS:
+            raise ValueError(f"dissent note is over {CHAIR_DISSENT_WORDS} words")
+        return v
+
+
+VERIFIER_SCHEMA: dict[str, Any] = _obj(
+    {
+        "labels": {
+            "type": "array",
+            "items": _obj(
+                {
+                    "id": _STR,
+                    "label": {"type": "string", "enum": list(CLAIM_LABELS)},
+                    "reason": _STR,
+                }
+            ),
+        }
+    }
+)
+CHAIR_SCHEMA: dict[str, Any] = _obj({"summary": _STR, "dissent_note": _STR})

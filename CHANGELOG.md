@@ -1,5 +1,51 @@
 # Changelog
 
+## 2026-12-08 — Phase 5: verifier, debate, Chair, verdict and the Stock Council page
+
+Built and tested against a fake Claude API. No live call has been made, because no API key is set here.
+
+- **Verifier** (`verifier.py`):
+  - Labels each key point and rebuttal verified, unverified or false.
+  - Code resolves the evidence first: pack values, calc and DCF records, and page text near the claim's numbers.
+  - Code labels without the model where it can: no evidence gives unverified; an unchanged point keeps its label; a failed or still-malformed reply gives unverified.
+  - Up to 30 claims per call. Runs after every round.
+- **Round 2** (`debate.py`): cross-examination with peers labelled A–F.
+  - The labels are shuffled per viewer and stored.
+  - Each rebuttal names a peer's Round 1 point by number.
+  - Forced advocate dissent against the analysts' majority, on its two strongest claims. A reply that skips them is sent back once.
+- **Round 3:** runs when D over the analysts is above 35 after Round 2. It covers only the three most-rebutted analyst claims, and rebutting anything else is sent back.
+- **Both debate rounds:** fetch but no search; Round 1 calc and DCF ids stay citable; a score change needs a number-checked reason.
+- **Chair** (`chair.py`): the summary must name the computed action, and every number must be in the verdict or the agents' outputs. It is sent back once; after that the verdict is stored without a summary. The Chair no longer writes the disclaimer; the page shows it.
+- **Orchestrator** (`orchestrator.py`):
+  - Order of a run: Round 1 → verifier → Round 2 → verifier → interim verdict → Round 3 if D > 35 → verifier → final verdict → Chair → one verdict row.
+  - An agent whose Round 2 reply fails keeps its Round 1 output.
+  - Weights come from presets.yaml or a saved profile.
+- **`aggregate.flip_points`:** the band edges C would have to cross, for "what would flip it". Display only; the action still comes from `action_for`.
+- **Audit** (migration 0014): `council_verdicts`, `council_claim_labels` and `council_peer_labels`, all append-only with triggers. The verdict row stores D and C after Round 2 and the contested claims.
+- **API:** `GET /council/{isin}/latest` and `GET /council/runs/{run_id}` (`view.py`). Read only. Every number comes from a stored row, and rebuttals are resolved to the claims they attack.
+- **Stock Council page** (`/stock/[isin]`), per the wireframe:
+  - header with price, 1D and 1Y moves, and the composite;
+  - verdict card with the Chair summary;
+  - analysts and advocates in separate lists, each with its R1→R2→R3 moves and expandable detail;
+  - six tabs: Debate timeline (each rebuttal, its verifier label and the score change), Evidence, Peers, Management, News, Financials;
+  - top 3 bull and bear points, what would flip it, the Chair's dissent note, the disclaimer, the audit ID, and models and prompt hashes;
+  - Re-run and Watchlist disabled until Phase 6;
+  - the Screener links each stock to its page.
+- **CLI:** `make council ISIN=...` now runs the full council (`--max-round`, `--profile`); the old Round 1-only command is `round1`.
+- **Tidy-ups:**
+  - The disclaimer has one Python constant (`schemas.DISCLAIMER`), and a test checks the web copy word for word.
+  - Synthetic test ISINs now carry valid check digits.
+- **Tests:**
+  - 366 pytest pass, 41 of them new: 19 debate and full-run, 10 verifier, 8 flip-point, 4 API.
+  - 21 vitest pass, 11 new.
+  - `aggregate.py` stays at 100% branch coverage.
+  - Ruff, mypy strict, eslint, tsc and `next build` are clean.
+  - A Playwright check against a seeded database and the real API found:
+    - all six tabs render their content, with no console errors;
+    - every coloured score carries ▲ or ▼;
+    - on a phone, the agent strip scrolls sideways with no page overflow;
+    - earlier runs, invalid ISINs and stocks with no verdict are handled.
+
 ## 2026-12-08 — Phase 4: all seven agents, Round 1 in parallel, valuation tools, eval
 
 Built and tested against a fake Claude API. No live call has been made, because no API key is set here; the measured numbers for SPEC section 12 come from the owner's first `eval` run.

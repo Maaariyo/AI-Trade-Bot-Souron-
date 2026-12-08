@@ -1,6 +1,7 @@
 """aggregate.py (SPEC sections 7 and 13): the three worked examples to 2 decimals, the
 edge cases, the band boundaries, and 100% line coverage."""
 
+import math
 from datetime import date
 from typing import Any
 
@@ -13,6 +14,7 @@ from services.council.aggregate import (
     advocate_gap,
     aggregate,
     allocation_pct,
+    flip_points,
 )
 from services.council.schemas import ANALYSTS
 from services.factors.definitions import load_presets
@@ -243,3 +245,25 @@ def test_allocation_rules() -> None:
 def test_publish_mode_never_sizes_a_position() -> None:
     v = aggregate(ISIN, AS_OF, _all(60), WEIGHTS, sigma_stock=0.25, mode="publish")
     assert v.action == "BUY" and v.allocation_pct == 0
+
+
+@pytest.mark.parametrize(
+    ("c", "k", "flips"),
+    [
+        (-5.0, 0.85, [("up", 15.0, "ACCUMULATE"), ("down", -15.0, "REDUCE")]),
+        (28.71, 0.86, [("up", 40.0, "BUY"), ("down", 15.0, "HOLD")]),
+        (15.0, 0.9, [("up", 40.0, "BUY"), ("down", 15.0, "HOLD")]),  # on the edge
+        (-15.0, 0.9, [("up", -15.0, "HOLD"), ("down", -40.0, "AVOID")]),
+        (50.0, 0.55, [("down", 15.0, "HOLD")]),  # ACCUMULATE: K too low for BUY
+        (-50.0, 0.55, [("up", -15.0, "HOLD")]),  # REDUCE: K too low for AVOID
+        (-50.0, 0.7, [("up", -40.0, "REDUCE")]),
+        (60.0, 0.4, []),  # NO CONSENSUS: no C flips it
+    ],
+)
+def test_flip_points(c: float, k: float, flips: list[tuple[str, float, str]]) -> None:
+    got = flip_points(c, k)
+    assert [(f.direction, f.at, f.action) for f in got] == flips
+    for f in got:  # each flip agrees with the bands just past the edge
+        step = math.inf if f.direction == "up" else -math.inf
+        probe = f.at if action_for(f.at, k) == f.action else math.nextafter(f.at, step)
+        assert action_for(probe, k) == f.action != action_for(c, k)

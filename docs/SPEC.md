@@ -559,6 +559,15 @@ Read CLAUDE.md and docs/SPEC.md. Implement services/council: schemas.py (AgentOp
 Read CLAUDE.md and docs/SPEC.md. Add the other six agent prompts, plus verifier.md and chair.md, in services/council/agents/ following the SPEC table (role, mandate, inputs, search max_uses, effort). Implement tools/dcf.py (reverse DCF and bull/base/bear scenarios) and expose it with calc to the Deep Reasoner as client tools; validate that scenario probabilities sum to 1. Run Round 1 in parallel and blind. Add an eval script that runs 10 fixed stocks and reports scores, invalid rate, input, output and thinking tokens, searches, cost, time and served model per agent. Write the measured numbers into SPEC "Cost and latency budget".
 ```
 
+**As built (Phase 4, 8 Dec 2026).** Everything above is built and tested against a fake API. The live part of done-when (10 stocks, the 20-output lens check, the measured costs) needs the owner's API key: run `make council ARGS="eval --yes"`, tick the lens boxes in the report, and paste its tables into section 12. Decisions made while building:
+- **Data pack v2.** Added peers (up to 5 from the same industry, or the sector when the industry has fewer than 3 members, nearest in market cap), industry aggregates over 8 quarters, market-wide base rates, index returns and an event calendar, all point in time. P/E is on both TTM and the latest fiscal year.
+- **Base rates are trailing and cross-sectional.** They show how many screened companies reached a growth rate over the last 3 years, not how many will sustain it. The screen covers listed companies only, so companies that failed and delisted are missing and high growth looks commoner than it was. The Deep Reasoner prompt says so.
+- **Valuation tools.** `tools/dcf.py` has reverse DCF, bull/base/bear scenarios and reverse P/B for lenders, all solved by code. Facts come only from pack fields; the model supplies only bounded assumptions (cost of equity 6–25%, terminal growth 0–8% and at least 1 point below it, 3–15 years). The validator makes the Deep Reasoner cite a `dcf_N` result whenever the pack allows a DCF.
+- **Assumptions are citable.** A `dcf_N` id covers its assumptions too, so "at a 13% cost of equity" passes. The prompt tells the agent to label assumptions; the Phase 5 verifier must catch an assumption written as a fact.
+- **Industry & Macro has no macro data.** There are no rates, commodity or FX series in the pack and the agent has no web search, so it is told to list what is missing in `data_gaps`. Add a macro feed before relying on its macro view.
+- **Parallel Round 1.** Up to 7 agents run at once (`COUNCIL__PARALLEL_AGENTS`). Each call reserves its worst-case cost under a lock before it starts, so concurrent calls can't jointly pass a cap. Worst-case means `max_tokens`: 32K for the Deep Reasoner (thinking included) and 16K for the rest.
+- **Audit additions** (migration 0013): thinking tokens and latency per call, the tool name and outputs per calc or valuation call, and elapsed time per agent output.
+
 ### Phase 5: Debate, verifier, aggregation, verdict page
 
 **Done when** `aggregate.py` reproduces all three worked examples exactly (example 1: C = +28.71, D = 14.03, K = 0.860, Q = 0.570, ACCUMULATE, A = 1.12%) plus the edge-case tests in the Testing section, and the Stock Council page renders every tab.
@@ -618,6 +627,13 @@ Start this only after 24 monthly evaluation dates with a positive incremental IC
 **Batch caveat.** The Batches API throttles web search per organisation, so big batches with lots of searching can run slowly ([web search docs](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)).
 
 **Latency.** There are no measurements yet, only targets: an on-demand single-stock run in under 5 minutes, and the nightly run done by 06:00 IST. Measure both in Phase 4 and record them here.
+
+**Measured, Phase 4 Round 1.** Pending the owner's first eval run; no live call has been made yet. Run `make council ARGS="eval --yes"` (10 stocks × 7 agents, Standard setup, standard API). The report in `docs/eval/` has a "Per agent" table (served model, valid rate, input, cache-read, output and thinking tokens, searches, fetches, cost and time per run) and a "Per stock" summary. Paste both here and replace the v1 assumptions above with them.
+
+What to watch for in the numbers:
+- **Thinking is the unknown.** v1 assumed 2K output per agent and 8K for the Deep Reasoner. At high effort the Deep Reasoner may think far more. Its cap is 32K, which on Sonnet is up to $0.32 a run in output alone, four times the v1 allowance.
+- **Searches dominate the Haiku agents' cost.** News at 8 searches is $0.08 a run, more than its Haiku tokens.
+- **Wall time** is the slowest agent, usually the Deep Reasoner, not the sum.
 
 ## 13. Testing, backtesting and evaluation
 

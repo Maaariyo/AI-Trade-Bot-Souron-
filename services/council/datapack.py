@@ -4,8 +4,9 @@ One JSON document per (ISIN, as_of), built only from stored data and point in
 time (CLAUDE.md rule 4): fundamentals public before the end of the as_of day,
 prices up to as_of, filings, news and guidance dated on or before it. It holds
 the factor percentiles, five years of financials, eight quarters, shareholding,
-the management scorecard, governance events, and every filing, document and
-news URL an agent may web-fetch.
+the management scorecard, governance events, every filing, document and news URL
+an agent may web-fetch, and (v2) the peer table, industry aggregates, growth base
+rates, index trends and the catalyst calendar (`context.py`).
 
 The scorecard's actuals and hit counts are computed here, by code, from the
 fundamentals (CLAUDE.md rule 10), using only QUOTE_VERIFIED and HUMAN_REVIEWED
@@ -19,9 +20,7 @@ The pack is hashed (sha256 of canonical JSON) and stored append-only.
 
 import hashlib
 import json
-import re
 import statistics
-from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -30,13 +29,23 @@ import psycopg
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
+from services.council.context import (
+    Screen,
+    base_rates,
+    calendar,
+    indices_section,
+    peers_section,
+    sector_section,
+    valuation,
+)
+from services.council.periods import fy_label, fy_of, month_end, parse_period, quarter_label
 from services.council.validator import PackIndex, norm_url
-from services.factors.compute import PitFundamentals, cutoff, latest_run, load_run
+from services.factors.compute import PitFundamentals, cutoff, latest_run, load_run, ttm
 from services.factors.definitions import load_definitions, load_presets
 from services.factors.engine import score_universe
 from services.mgmt_guidance.review import USABLE
 
-PACK_VERSION = 1
+PACK_VERSION = 2  # v2 (Phase 4): peers, industry, base rates, indices, calendar, FCF
 MAX_PACK_TOKENS = 60_000
 CHARS_PER_TOKEN = 3  # deliberately low, so the estimate runs high
 PAISE_PER_CRORE = 1_000_000_000
@@ -98,56 +107,6 @@ def canonical_json(data: Any) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-# --- Labels ------------------------------------------------------------------------------
-
-
-def fy_of(d: date) -> int:
-    """Indian financial year (April-March) that `d` falls in, as its ending year."""
-    return d.year + 1 if d.month > 3 else d.year
-
-
-def fy_label(period_end: date) -> str:
-    return f"FY{fy_of(period_end) % 100:02d}"
-
-
-def quarter_label(period_end: date) -> str:
-    q = (period_end.month - 4) % 12 // 3 + 1
-    return f"Q{q}FY{fy_of(period_end) % 100:02d}"
-
-
-def _month_end(year: int, month: int) -> date:
-    return date(year, month, monthrange(year, month)[1])
-
-
-def parse_period(label: str) -> tuple[str, list[date]] | None:
-    """('FY'|'Q'|'H', quarter ends covered) for labels like FY26, FY2025-26, Q2FY26, H1 FY26."""
-    s = re.sub(r"[\s']", "", label.upper())
-    m = re.fullmatch(r"(?:(Q|H)([1-4])|([1-4])(Q|H))?FY(\d{2}|\d{4})(?:[-/](\d{2}|\d{4}))?", s)
-    if not m:
-        return None
-    kind = m.group(1) or m.group(4)
-    num = int(m.group(2) or m.group(3) or 0)
-    first, second = m.group(5), m.group(6)
-    year = int(second or first)
-    if second and len(second) == 2:  # FY2025-26: the year ends in 2026
-        year = int(first[:2] + second) if len(first) == 4 else 2000 + int(second)
-    elif year < 100:
-        year += 2000
-    ends = [
-        _month_end(year - 1, 6),
-        _month_end(year - 1, 9),
-        _month_end(year - 1, 12),
-        _month_end(year, 3),
-    ]
-    if kind is None:
-        return "FY", ends
-    if kind == "Q":
-        return "Q", [ends[num - 1]]
-    if num not in (1, 2):
-        return None
-    return "H", ends[(num - 1) * 2 : num * 2]
-
-
 # --- Fundamentals -------------------------------------------------------------------------
 
 
@@ -188,6 +147,8 @@ def _period_block(values: dict[str, float]) -> dict[str, float]:
     for f in _PCT:
         if f in values:
             out[f] = round(values[f], 2)
+    if "cfo" in values and "capex" in values:
+        out["fcf_cr"] = round((values["cfo"] - values["capex"]) / PAISE_PER_CRORE, 2)
     for name, num, den in (
         ("ebitda_margin_pct", "ebitda", "revenue"),
         ("pat_margin_pct", "pat", "revenue"),
@@ -248,7 +209,7 @@ def _period_value(
 
 
 def _prior(ends: list[date]) -> list[date]:
-    return [_month_end(e.year - 1, e.month) for e in ends]
+    return [month_end(e.year - 1, e.month) for e in ends]
 
 
 def guidance_actual(
@@ -436,21 +397,25 @@ def price_section(
     return out
 
 
-def factor_section(
-    conn: psycopg.Connection[TupleRow], isin: str, as_of: date
-) -> tuple[dict[str, Any], int | None]:
+def load_screen(conn: psycopg.Connection[TupleRow], as_of: date) -> Screen | None:
     run = latest_run(conn, as_of)
     if run is None:
-        return {}, None
+        return None
     stocks, values = load_run(conn, run.id)
-    me = next((s for s in stocks if s.isin == isin), None)
+    return Screen(run.as_of, stocks, values)
+
+
+def factor_section(screen: Screen | None, isin: str) -> dict[str, Any]:
+    if screen is None:
+        return {}
+    me = screen.stock(isin)
     if me is None:
-        return {"screen_as_of": run.as_of.isoformat()}, None
+        return {"screen_as_of": screen.as_of.isoformat()}
     presets = load_presets()
     defs = load_definitions()
     result = score_universe(
-        stocks,
-        values,
+        screen.stocks,
+        screen.values,
         defs,
         presets.presets[presets.default],
         presets.gates,
@@ -459,11 +424,11 @@ def factor_section(
     )
     scored = next(s for s in result.stocks if s.isin == isin)
     out: dict[str, Any] = {
-        "screen_as_of": run.as_of.isoformat(),
+        "screen_as_of": screen.as_of.isoformat(),
         "preset": presets.default,
         "passed_gates": scored.passed,
         "ranked_stocks": len(result.ranked),
-        "values": {k: round(v, 4) for k, v in sorted(values.get(isin, {}).items())},
+        "values": {k: round(v, 4) for k, v in sorted(screen.values.get(isin, {}).items())},
         "percentile": {k: round(v, 1) for k, v in sorted(scored.percentiles.items())},
         "family_score": {k: round(v, 1) for k, v in sorted(scored.family_scores.items())},
     }
@@ -473,7 +438,39 @@ def factor_section(
         out["composite"] = round(scored.composite, 2)
     if scored.rank is not None:
         out["rank"] = scored.rank
-    return out, me.mcap_paise
+    return out
+
+
+SUMMARY_FY_FIELDS = (
+    "revenue_cr",
+    "pat_cr",
+    "ebitda_margin_pct",
+    "pat_margin_pct",
+    "roe_pct",
+    "revenue_yoy_pct",
+    "pat_yoy_pct",
+)
+
+
+def company_summary(conn: psycopg.Connection[TupleRow], isin: str, as_of: date) -> dict[str, Any]:
+    """Latest-FY figures (`fy_*`) and trailing-twelve-month ones (`ttm_*`) for one company."""
+    pit = load_pit(conn, isin, as_of)
+    cut = cutoff(as_of)
+    out: dict[str, Any] = {}
+    annual = financials(pit, as_of)["annual"]
+    if annual:
+        label = next(reversed(annual))
+        out["latest_fy"] = label
+        out.update({f"fy_{k}": annual[label][k] for k in SUMMARY_FY_FIELDS if k in annual[label]})
+    revenue = ttm(pit, "revenue", cut)
+    if revenue and revenue > 0:
+        out["ttm_revenue_cr"] = _cr(revenue)
+        for f in ("ebitda", "pat"):
+            if (v := ttm(pit, f, cut)) is not None:
+                out[f"ttm_{f}_margin_pct"] = round(v / revenue * 100, 2)
+                if f == "pat":
+                    out["ttm_pat_cr"] = _cr(v)
+    return out
 
 
 def shareholding(pit: PitFundamentals, as_of: date) -> dict[str, Any]:
@@ -563,7 +560,22 @@ def build_pack(conn: psycopg.Connection[TupleRow], isin: str, as_of: date) -> Da
         raise ValueError(f"unknown ISIN {isin}")
     name, symbol, bse_code, industry, sector, ftype, status, surveillance = sec
     pit = load_pit(conn, isin, as_of)
-    factors, mcap = factor_section(conn, isin, as_of)
+    screen = load_screen(conn, as_of)
+    me = screen.stock(isin) if screen else None
+    mcap = me.mcap_paise if me else None
+    fin = financials(pit, as_of)
+    price = price_section(conn, isin, as_of, mcap)
+    me_summary = company_summary(conn, isin, as_of)
+    price.update(valuation(_cr(mcap), me_summary))
+    presets = load_presets()
+    market: dict[str, Any] = {}
+    if screen is not None and me is not None:
+        market = {
+            "peers": peers_section(screen, me, lambda i: company_summary(conn, i, as_of)),
+            "industry": sector_section(conn, screen, me, as_of, presets.min_group_size),
+        }
+    if screen is not None:
+        market["base_rates"] = base_rates(screen)
     data: dict[str, Any] = {
         "meta": {
             "pack_version": PACK_VERSION,
@@ -580,11 +592,14 @@ def build_pack(conn: psycopg.Connection[TupleRow], isin: str, as_of: date) -> Da
             "units": "money in crore of rupees (_cr); percentages in percent (_pct); "
             "fiscal years end in March (FY25 = Apr 2024-Mar 2025)",
         },
-        "price": price_section(conn, isin, as_of, mcap),
-        "factors": factors,
-        "financials": financials(pit, as_of),
+        "price": price,
+        "factors": factor_section(screen, isin),
+        "financials": fin,
         "shareholding": shareholding(pit, as_of),
         "mgmt": {"guidance": scorecard(conn, pit, isin, as_of)},
+        **market,
+        "indices": indices_section(conn, as_of),
+        "calendar": calendar(conn, pit, isin, as_of),
         **_dated_rows(conn, isin, as_of),
     }
     data = _strip_empty(data)

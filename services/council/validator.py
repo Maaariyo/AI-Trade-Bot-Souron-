@@ -27,7 +27,7 @@ Do not loosen these checks to make an output pass (CLAUDE.md rule 2).
 """
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urldefrag
 
@@ -220,7 +220,7 @@ def _evidence_support(
     evidence: list[DataEvidence | CalcEvidence | UrlEvidence],
     where: str,
     pack: PackIndex,
-    calcs: Mapping[str, float],
+    calcs: Mapping[str, float | Sequence[float]],
     sources: Sources,
     errors: list[str],
 ) -> list[float]:
@@ -236,7 +236,7 @@ def _evidence_support(
             if ev.id not in calcs:
                 errors.append(f"{where}: cites calc id {ev.id!r}, which was not returned")
             else:
-                support.append(calcs[ev.id])
+                support += _numbers(calcs[ev.id])
         else:
             url = norm_url(ev.url)
             if url not in sources.texts and url not in pack.urls:
@@ -261,19 +261,40 @@ def _check_text(
             )
 
 
+def _numbers(value: float | Sequence[float]) -> list[float]:
+    return [float(value)] if isinstance(value, int | float) else [float(x) for x in value]
+
+
+_DCF_BASE = re.compile(r"financials\.annual\.FY\d{2}\.(?:fcf_cr|pat_cr)")
+
+
+def dcf_possible(pack: PackIndex) -> bool:
+    """Whether the pack holds what a valuation tool needs: a market value and a positive
+    annual cash flow or profit, or P/B and ROE for a lender."""
+    numbers = pack.numbers
+    if numbers.get("factors.values.pb", 0) > 0 and "factors.values.roe" in numbers:
+        return True
+    return numbers.get("price.mcap_cr", 0) > 0 and any(
+        v > 0 for k, v in numbers.items() if _DCF_BASE.fullmatch(k)
+    )
+
+
 def validate(
     out: OpinionOut,
     *,
     agent_id: str,
     pack: PackIndex,
-    calcs: Mapping[str, float],
+    calcs: Mapping[str, float | Sequence[float]],
     sources: Sources,
 ) -> Validation:
     v = Validation()
     exempt = [float(out.score), out.confidence, out.confidence * 100, float(out.horizon_months)]
+    for sc in out.scenarios or []:
+        exempt += [sc.probability, sc.probability * 100]
 
     # Rule 1, per key point.
-    all_support: list[float] = list(calcs.values()) + sources.numbers()
+    all_support: list[float] = [x for c in calcs.values() for x in _numbers(c)]
+    all_support += sources.numbers()
     for i, kp in enumerate(out.key_points, start=1):
         where = f"key point {i}"
         support = _evidence_support(kp.evidence, where, pack, calcs, sources, v.errors)
@@ -284,8 +305,11 @@ def validate(
         support = _evidence_support(rb.evidence, where, pack, calcs, sources, v.errors)
         all_support += support
         _check_text(rb.rebuttal, support, exempt, where, v.errors)
-    # Rule 1, thesis: anything the output cites, any calc, any retrieved source.
+    # Rule 1, thesis and scenario theses: anything the output cites, any calc or valuation
+    # result, any retrieved source.
     _check_text(out.thesis, all_support, exempt, "thesis", v.errors)
+    for sc in out.scenarios or []:
+        _check_text(sc.thesis, all_support, exempt, f"{sc.name} scenario", v.errors)
 
     # Rule 3.
     band = stance_for(out.score)
@@ -310,6 +334,18 @@ def validate(
         total = sum(s.probability for s in out.scenarios or [])
         if abs(total - 1) > 0.001 or any(not 0 <= s.probability <= 1 for s in out.scenarios or []):
             v.errors.append(f"scenario probabilities sum to {total:.4f}, not 1")
+        evidence = [ev for kp in out.key_points for ev in kp.evidence]
+        evidence += [ev for rb in out.rebuttals or [] for ev in rb.evidence]
+        cited = {
+            ev.id
+            for ev in evidence
+            if isinstance(ev, CalcEvidence) and ev.id.startswith("dcf_") and ev.id in calcs
+        }
+        if not cited and dcf_possible(pack):
+            v.errors.append(
+                "the Deep Reasoner must cite a valuation-tool result (dcf_N): DCF numbers "
+                "come only from the reverse_dcf, dcf_scenarios or reverse_pb tools"
+            )
     elif out.scenarios:
         v.errors.append("only the Deep Reasoner writes scenarios")
     return v

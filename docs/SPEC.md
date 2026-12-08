@@ -620,7 +620,7 @@ Read CLAUDE.md and docs/SPEC.md. Implement verifier.py (labels each key claim ve
 - The Chair gets the verdict exactly as the page shows it, and the agents' final outputs.
 - Code rejects:
   - a summary that doesn't name the computed action;
-  - any number not in the verdict (with its roundings, and K and Q as percentages) or in the agents' outputs.
+  - any number not in the verdict (with its roundings, and K and Q as percentages) or in the number-checked parts of the agents' final outputs. Numbers in `would_change_my_mind` and `risks` are never checked, so they don't count.
 - A failing reply is sent back once. If it fails again, the verdict is stored with `chair_status` INVALID and no summary.
 - The Chair doesn't write the disclaimer; the page shows it under every verdict.
 

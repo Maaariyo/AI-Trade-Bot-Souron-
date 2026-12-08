@@ -15,7 +15,7 @@ Built and tested against a fake Claude API. No live call has been made, because 
   - Forced advocate dissent against the analysts' majority, on its two strongest claims. A reply that skips them is sent back once.
 - **Round 3:** runs when D over the analysts is above 35 after Round 2. It covers only the three most-rebutted analyst claims, and rebutting anything else is sent back.
 - **Both debate rounds:** fetch but no search; Round 1 calc and DCF ids stay citable; a score change needs a number-checked reason.
-- **Chair** (`chair.py`): the summary must name the computed action, and every number must be in the verdict or the agents' outputs. It is sent back once; after that the verdict is stored without a summary. The Chair no longer writes the disclaimer; the page shows it.
+- **Chair** (`chair.py`): the summary must name the computed action, and every number must be in the verdict or in the number-checked parts of the agents' outputs (not `would_change_my_mind` or `risks`). It is sent back once; after that the verdict is stored without a summary. The Chair no longer writes the disclaimer; the page shows it.
 - **Orchestrator** (`orchestrator.py`):
   - Order of a run: Round 1 → verifier → Round 2 → verifier → interim verdict → Round 3 if D > 35 → verifier → final verdict → Chair → one verdict row.
   - An agent whose Round 2 reply fails keeps its Round 1 output.
@@ -36,7 +36,7 @@ Built and tested against a fake Claude API. No live call has been made, because 
   - The disclaimer has one Python constant (`schemas.DISCLAIMER`), and a test checks the web copy word for word.
   - Synthetic test ISINs now carry valid check digits.
 - **Tests:**
-  - 366 pytest pass, 41 of them new: 19 debate and full-run, 10 verifier, 8 flip-point, 4 API.
+  - 367 pytest pass, 42 of them new: 20 debate, Chair and full-run, 10 verifier, 8 flip-point, 4 API.
   - 21 vitest pass, 11 new.
   - `aggregate.py` stays at 100% branch coverage.
   - Ruff, mypy strict, eslint, tsc and `next build` are clean.

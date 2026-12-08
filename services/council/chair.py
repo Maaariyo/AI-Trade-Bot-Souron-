@@ -2,8 +2,9 @@
 
 The verdict is computed before the Chair is called, and the Chair can't change it. Code
 checks the reply: the summary must name the computed action, and every number in either
-text must match (within 0.5%) a number in the verdict as shown, or a number in the agents'
-final outputs. A reply that fails is sent back once; after that the verdict stands without
+text must match (within 0.5%) a number in the verdict as shown, or a number in the parts of
+the agents' final outputs the validator checked (thesis, key points, score change reason,
+scenarios). A reply that fails is sent back once; after that the verdict stands without
 a summary.
 """
 
@@ -69,7 +70,9 @@ def allowed_numbers(v: Verdict, finals: Mapping[str, AgentResult]) -> list[float
         if o is None:
             continue
         out += [float(o.score), o.confidence, o.confidence * 100, float(o.horizon_months)]
-        texts = [o.thesis, *(kp.claim for kp in o.key_points), *o.would_change_my_mind]
+        # Only text the validator number-checked. would_change_my_mind and risks hold
+        # hypothetical thresholds nobody checks, so their numbers can't back the Chair.
+        texts = [o.thesis, *(kp.claim for kp in o.key_points)]
         texts += [o.score_change_reason or "", *(s.thesis for s in o.scenarios or [])]
         out += [c for t in texts for m in find_numbers(t) for c in m.candidates]
     return out

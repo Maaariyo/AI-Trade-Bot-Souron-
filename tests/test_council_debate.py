@@ -30,7 +30,7 @@ from services.council.debate import (
     strongest_claims,
 )
 from services.council.orchestrator import FullRun, run_full
-from services.council.schemas import DISCLAIMER, AgentOpinion, OpinionOut
+from services.council.schemas import ANALYSTS, DISCLAIMER, AgentOpinion, OpinionOut
 from services.council.verifier import Claim, Label
 from services.factors.compute import run_screen
 from tests.fake_claude import (
@@ -274,6 +274,32 @@ def test_contested_claims_rank_by_hits_then_distance_from_c() -> None:
         ("news_catalyst", 1),
         ("industry_macro", 1),
     ]
+
+
+def test_chair_numbers_come_only_from_checked_text() -> None:
+    """A number in would_change_my_mind or risks is never validator-checked, so it can't
+    back a number in the Chair's summary (CLAUDE.md rule 2)."""
+    from services.council import chair
+    from services.council.aggregate import AnalystInput, aggregate
+
+    r = fake_result("news_catalyst", 20, ("Revenue rose 14.2% in FY26", "+"))
+    r.opinion = r.opinion.model_copy(
+        update={"would_change_my_mind": ["Margins above 23.5%"], "risks": ["Debt at 3.7x"]}
+    )
+    analysts = [AnalystInput(a, 20.0, 0.6, valid=True) for a in ANALYSTS]
+    v = aggregate("INE000X01010", AS_OF, analysts, dict.fromkeys(ANALYSTS, 1.0))
+    allowed = chair.allowed_numbers(v, {"news_catalyst": r})
+    assert any(abs(x - 14.2) < 1e-9 for x in allowed)
+    assert not any(abs(x - 23.5) < 1e-6 or abs(x - 3.7) < 1e-6 for x in allowed)
+    _, errors = chair.parse_chair(v, allowed)(
+        json.dumps(
+            {
+                "summary": f"{v.action}: margins above 23.5% would change it.",
+                "dissent_note": "None.",
+            }
+        )
+    )
+    assert errors and "23.5" in errors[0]
 
 
 # --- A council with a neutral majority: no Round 3 ------------------------------------------

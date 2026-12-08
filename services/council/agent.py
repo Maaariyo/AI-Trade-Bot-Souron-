@@ -31,7 +31,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -129,9 +129,13 @@ def web_tools(
     model: str,
     search_domains: list[str],
     fetch_domains: list[str],
+    *,
+    search: bool = True,
 ) -> list[dict[str, Any]]:
+    """The agent's server tools. Debate rounds pass search=False: they may re-fetch a page
+    to cite it (numbers must come from a fetch in the same response), but not search."""
     council = settings.council
-    n_search = council.search_max_uses.get(agent_id, 0)
+    n_search = council.search_max_uses.get(agent_id, 0) if search else 0
     n_fetch = council.fetch_max_uses.get(agent_id, 0)
     if not n_search and not n_fetch:
         return []
@@ -211,15 +215,8 @@ def final_text(blocks: Sequence[dict[str, Any]]) -> str:
 
 
 def parse_opinion(text: str) -> tuple[OpinionOut | None, list[str]]:
-    try:
-        raw = json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r"\{.*\}", text, re.S)
-        try:
-            raw = json.loads(m.group(0)) if m else None
-        except json.JSONDecodeError:
-            raw = None
-    if not isinstance(raw, dict):
+    raw = parse_json_object(text)
+    if raw is None:
         return None, ["the reply was not a JSON object"]
     try:
         return OpinionOut.model_validate(raw), []
@@ -261,6 +258,17 @@ class RunContext:
     spent_usd: Decimal = Decimal(0)
     reserved_usd: Decimal = Decimal(0)  # estimates of calls in flight
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # Each agent's calc and valuation tools, kept across rounds so an id from Round 1
+    # (a logged result) stays citable later and new ids never collide with it.
+    tools: dict[str, tuple[Calculator, dcf.DcfTools | None]] = field(default_factory=dict)
+
+    def tools_for(self, agent_id: str) -> tuple[Calculator, dcf.DcfTools | None]:
+        with self.lock:
+            if agent_id not in self.tools:
+                values = dict(self.index.numbers)
+                valuation = dcf.DcfTools(values) if agent_id in VALUATION_AGENTS else None
+                self.tools[agent_id] = (Calculator(values), valuation)
+            return self.tools[agent_id]
 
     def reserve(self, estimate: Decimal) -> None:
         """Check the caps counting calls in flight, then hold the estimate until the call
@@ -295,6 +303,17 @@ class AgentResult:
     mode: str
     elapsed_s: float = 0.0
     usage: Usage = field(default_factory=Usage)
+    sources: Sources = field(default_factory=Sources)  # what this round's calls retrieved
+
+
+@dataclass(frozen=True)
+class Brief:
+    """Rounds 2 and 3: what the agent is shown beyond the pack, and the extra checks on
+    its reply (rebuttal targets, forced dissent). Built by debate.py."""
+
+    text: str
+    prior_score: int
+    check: Callable[[OpinionOut], list[str]] = lambda out: []
 
 
 class _Stop(Exception):
@@ -318,9 +337,10 @@ class _Agent:
     prompt: str
     schema: dict[str, Any]
     web: list[dict[str, Any]]
-    calc: Calculator
+    calc: Calculator | None  # None: no client tools (the verifier and the Chair)
     valuation: dcf.DcfTools | None = None
     max_tokens: int = 16_000
+    brief: Brief | None = None
     sources: Sources = field(default_factory=Sources)
     attempt: int = 1
     seq: int = 0
@@ -331,11 +351,13 @@ class _Agent:
 
     @property
     def client_tools(self) -> list[dict[str, Any]]:
+        if self.calc is None:
+            return []
         return [TOOL_DEFINITION, *(dcf.TOOL_DEFINITIONS if self.valuation is not None else [])]
 
     @property
     def results(self) -> dict[str, float | tuple[float, ...]]:
-        out: dict[str, float | tuple[float, ...]] = dict(self.calc.results)
+        out: dict[str, float | tuple[float, ...]] = dict(self.calc.results if self.calc else {})
         if self.valuation is not None:
             out.update(self.valuation.results)
         return out
@@ -354,11 +376,14 @@ class _Agent:
 
     def task(self) -> str:
         meta = self.ctx.pack.data["meta"]
-        return (
-            f"Stock: {meta['name']} (ISIN {meta['isin']}). As of {meta['as_of']}. "
-            f"Round {self.round_no}, blind: you have not seen the other agents' views.\n"
-            f"Web search is limited to: {', '.join(self.ctx.search_domains)}."
-        )
+        head = f"Stock: {meta['name']} (ISIN {meta['isin']}). As of {meta['as_of']}. "
+        if self.brief is None:
+            head += f"Round {self.round_no}, blind: you have not seen the other agents' views."
+        else:
+            head += f"Round {self.round_no}, cross-examination.\n\n{self.brief.text}"
+        if any(t.get("name") == "web_search" for t in self.web):
+            head += f"\nWeb search is limited to: {', '.join(self.ctx.search_domains)}."
+        return head
 
     def _estimate(self, params: dict[str, Any]) -> tuple[Decimal, int]:
         council = self.ctx.settings.council
@@ -457,9 +482,10 @@ class _Agent:
             "max_tokens": self.max_tokens,
             "system": [{"type": "text", "text": self.prompt}],
             "messages": messages,
-            "tools": tools,
             "output_config": output_config,
         }
+        if tools:
+            params["tools"] = tools
         if self.model in council.fallback_models:
             params["betas"] = [council.fallback_beta]
             params["fallbacks"] = "default"
@@ -547,7 +573,11 @@ class _Agent:
             name, request = block.get("name"), block.get("input")
             if not isinstance(request, dict):
                 request = {}
-            if name == TOOL_NAME and isinstance(request.get("expression"), str):
+            if (
+                self.calc is not None
+                and name == TOOL_NAME
+                and isinstance(request.get("expression"), str)
+            ):
                 record = self.calc.evaluate(request["expression"])
                 self._log_tool(
                     TOOL_NAME,
@@ -622,7 +652,11 @@ class _Agent:
                 pack=self.ctx.index,
                 calcs=self.results,
                 sources=self.sources,
+                round_no=self.round_no,
+                prior_score=self.brief.prior_score if self.brief else None,
             ).errors
+            if self.brief is not None:
+                errors += self.brief.check(out)
         return out, errors, text
 
 
@@ -706,9 +740,15 @@ def _run_split(agent: _Agent) -> tuple[OpinionOut | None, list[str], str]:
     return _final_loop(agent, messages, agent.client_tools)
 
 
-def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentResult:
+def run_agent(
+    ctx: RunContext, agent_id: AgentId, round_no: int = 1, brief: Brief | None = None
+) -> AgentResult:
+    """One agent, one round. Round 1 is blind; later rounds need the debate brief."""
+    if (round_no == 1) != (brief is None):
+        raise ValueError("Round 1 takes no brief; Rounds 2 and 3 need one")
     settings = ctx.settings
     model = settings.models.id(settings.council.tier(agent_id))
+    calc, valuation = ctx.tools_for(agent_id)
     agent = _Agent(
         ctx=ctx,
         agent_id=agent_id,
@@ -717,10 +757,18 @@ def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentRes
         effort=getattr(settings.effort, agent_id),
         prompt=prompt_text(agent_id),
         schema=output_schema(agent_id, round_no),
-        web=web_tools(settings, agent_id, model, ctx.search_domains, ctx.fetch_domains),
-        calc=Calculator(dict(ctx.index.numbers)),
-        valuation=dcf.DcfTools(dict(ctx.index.numbers)) if agent_id in VALUATION_AGENTS else None,
+        web=web_tools(
+            settings,
+            agent_id,
+            model,
+            ctx.search_domains,
+            ctx.fetch_domains,
+            search=round_no == 1,
+        ),
+        calc=calc,
+        valuation=valuation,
         max_tokens=settings.council.max_tokens_for(agent_id),
+        brief=brief,
     )
     started = time.monotonic()
     mode = settings.council.call_mode if agent.web else "auto"
@@ -785,7 +833,68 @@ def run_agent(ctx: RunContext, agent_id: AgentId, round_no: int = 1) -> AgentRes
         mode,
         round(time.monotonic() - started, 3),
         agent.usage,
+        agent.sources,
     )
+
+
+RETRY_PLAIN = (
+    "Your JSON failed these checks:\n{errors}\n\nReturn the corrected JSON in the same schema."
+)
+
+
+def caller(ctx: RunContext, agent_id: str, round_no: int, schema: dict[str, Any]) -> _Agent:
+    """A tool-less agent for one structured question per call (the verifier, the Chair).
+    Use one per pass: its calls share a sequence in the audit."""
+    settings = ctx.settings
+    return _Agent(
+        ctx=ctx,
+        agent_id=agent_id,
+        round_no=round_no,
+        model=settings.models.id(settings.council.tier(agent_id)),
+        effort=getattr(settings.effort, agent_id),
+        prompt=prompt_text(agent_id),
+        schema=schema,
+        web=[],
+        calc=None,
+        max_tokens=settings.council.max_tokens_for(agent_id),
+    )
+
+
+def ask[T](
+    agent: _Agent, content: str, parse: Callable[[str], tuple[T | None, list[str]]]
+) -> tuple[str, T | None, list[str], str]:
+    """Ask once, check the reply with `parse`, and send the errors back once.
+    Returns (status, value, errors, raw reply); value is None unless status is VALID."""
+    agent.attempt = 1
+    messages: list[dict[str, Any]] = [{"role": "user", "content": content}]
+    try:
+        reply = agent.converse(messages, [], with_schema=True)
+        raw = final_text(jsonable(list(reply.content)))
+        value, errors = parse(raw)
+        if errors:
+            agent.attempt = 2
+            retry = RETRY_PLAIN.format(errors="\n".join(f"- {e}" for e in errors))
+            messages.append({"role": "user", "content": retry})
+            reply = agent.converse(messages, [], with_schema=True)
+            raw = final_text(jsonable(list(reply.content)))
+            value, errors = parse(raw)
+    except _Stop as stop:
+        return stop.status, None, [stop.message], ""
+    if value is None or errors:
+        return "INVALID", None, errors, raw
+    return "VALID", value, [], raw
+
+
+def parse_json_object(text: str) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            raw = json.loads(m.group(0)) if m else None
+        except json.JSONDecodeError:
+            raw = None
+    return raw if isinstance(raw, dict) else None
 
 
 def _ms(started: float) -> int:
@@ -820,6 +929,45 @@ def start_run(
     return int(row[0]), pack
 
 
+def open_run(
+    conn: psycopg.Connection[TupleRow],
+    api: MessagesAPI,
+    settings: Settings,
+    isin: str,
+    as_of: date,
+    agents: Sequence[str],
+    *,
+    now: Callable[[], datetime],
+) -> RunContext:
+    """Build and store the pack, write the run row, and set up the run's context."""
+    run_id, pack = start_run(conn, settings, isin, as_of, agents, now=now())
+    ir_row = conn.execute("SELECT ir_domain FROM securities WHERE isin = %s", (isin,)).fetchone()
+    search, fetch = domains_for(settings, ir_row[0] if ir_row else None, pack)
+    return RunContext(conn, settings, api, run_id, pack, pack.index(), search, fetch, now)
+
+
+def run_round(
+    ctx: RunContext,
+    agents: Sequence[AgentId],
+    round_no: int = 1,
+    briefs: Mapping[str, Brief] | None = None,
+) -> list[AgentResult]:
+    """One round. Agents run in parallel (`council.parallel_agents`); results come back in
+    the order asked for. Rounds 2 and 3 need a brief per agent."""
+    if not agents:
+        return []
+
+    def one(a: AgentId) -> AgentResult:
+        return run_agent(ctx, a, round_no, briefs[a] if briefs is not None else None)
+
+    workers = min(ctx.settings.council.parallel_agents, len(agents))
+    if workers == 1:
+        return [one(a) for a in agents]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="council") as pool:
+        futures = [pool.submit(one, a) for a in agents]
+    return [f.result() for f in futures]
+
+
 def run_council(
     conn: psycopg.Connection[TupleRow],
     api: MessagesAPI,
@@ -830,15 +978,6 @@ def run_council(
     *,
     now: Callable[[], datetime],
 ) -> CouncilRun:
-    """Round 1, blind: every agent sees only the data pack. Agents run in parallel
-    (`council.parallel_agents`); results come back in the order asked for."""
-    run_id, pack = start_run(conn, settings, isin, as_of, agents, now=now())
-    ir_row = conn.execute("SELECT ir_domain FROM securities WHERE isin = %s", (isin,)).fetchone()
-    search, fetch = domains_for(settings, ir_row[0] if ir_row else None, pack)
-    ctx = RunContext(conn, settings, api, run_id, pack, pack.index(), search, fetch, now)
-    workers = min(settings.council.parallel_agents, len(agents)) or 1
-    if workers == 1:
-        return CouncilRun(run_id, pack, [run_agent(ctx, a) for a in agents])
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="council") as pool:
-        futures = [pool.submit(run_agent, ctx, a) for a in agents]
-    return CouncilRun(run_id, pack, [f.result() for f in futures])
+    """Round 1 only, blind: every agent sees only the data pack."""
+    ctx = open_run(conn, api, settings, isin, as_of, agents, now=now)
+    return CouncilRun(ctx.run_id, ctx.pack, run_round(ctx, agents))

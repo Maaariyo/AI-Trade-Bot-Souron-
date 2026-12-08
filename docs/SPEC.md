@@ -576,11 +576,75 @@ Read CLAUDE.md and docs/SPEC.md. Add the other six agent prompts, plus verifier.
 Read CLAUDE.md and docs/SPEC.md. Implement verifier.py (labels each key claim verified/unverified/false against the pack, calc results and fetched sources), debate.py (Round 2 cross-examination with anonymised peers and forced advocate dissent; Round 3 only when D over the analysts > 35, limited to the 3 most contested claims), aggregate.py (pure functions over the 5 analysts for v_a, C, D, K, Q, INSUFFICIENT EVIDENCE, the action bands, allocation A and the advocate gap G; no I/O), and the Chair summary. Put the three SPEC worked examples and the edge cases in unit tests. Build /stock/[isin] per the wireframe, with analysts and advocates shown separately and a debate timeline that shows each rebuttal, its verifier label and the score change.
 ```
 
-**As built (verdict maths only, 4 Dec 2026).** `aggregate.py` is built and passes the done-when maths: the three worked examples, the edge cases and 100% coverage. The verifier, debate, Chair and the Stock Council page are not built yet. Choices the SPEC leaves open:
+**As built (8 Dec 2026).** Built and tested against a fake Claude API; no live call has been made yet. The done-when holds: `aggregate.py` reproduces the three worked examples and the edge cases at 100% coverage, and a browser check rendered every tab of `/stock/[isin]` from a real API and database. Choices the SPEC leaves open:
+
+*Verdict maths*
 - INSUFFICIENT EVIDENCE leaves C, D, K and Q empty, so the card can't show a conviction built on 2 analysts.
 - An analyst with no output counts as v = 0, but its weight stays in Σw, so Q falls.
-- A is 0 when the stock's volatility is unknown.
+- A is 0 when the stock's volatility is unknown. σ_stock is the pack's 1-year volatility, divided by 100.
 - Decisions use unrounded values.
+- Final scores: each agent's latest valid output. An agent whose Round 2 reply fails validation keeps its Round 1 output, so a bad reply can't drop it from the verdict.
+- f comes from the verifier's labels on the key points of that final output. Rebuttals don't count towards f.
+
+*Verifier* (`verifier.py`, Haiku at low effort)
+- Code resolves the evidence first, so the model never looks anything up. Each claim goes out with its cited pack values, its calc or DCF record (inputs, the agent's assumptions, outputs), and about 300 characters of fetched page text around each number in the claim.
+- Code labels without the model where it can:
+  - a claim with no evidence is `unverified`;
+  - a key point repeated word for word with the same evidence keeps its earlier label (`carried`);
+  - a failed call, or a reply still malformed after one retry, gives `unverified` (`fallback`). A failed check must neither penalise nor certify.
+- Up to 30 claims go in one call.
+- The verifier runs after every round, Round 1 included.
+
+*Round 2* (`debate.py`)
+- Agents rebut a peer's Round 1 key point by member label and point number (`target`, `point`). Free text can't name the claim, so a rebuttal can't attack a claim nobody made.
+- Labels A–F are shuffled per viewer, seeded by run and viewer, and stored in `council_peer_labels`, so a label doesn't consistently name one agent across viewers (two viewers can still draw the same pairing by chance). A peer's calc ids are replaced by the tool's record, since only the owner may cite them.
+- Forced dissent:
+  - sides are bull (score +15 or more), bear (−15 or less) and neutral;
+  - the majority is a side held by more than half of the analysts with a valid output;
+  - an advocate on another side must rebut the majority's two strongest claims. These are the majority analysts' key points pointing the majority's way and not marked false, ranked verified first, then by w × c;
+  - a reply that skips them is sent back once.
+
+*Round 3*
+- Runs when D after Round 2 is above 35.
+- The three contested claims are the analysts' Round 1 key points rebutted most often in Round 2. Ties go to the claim whose owner sits furthest from C after Round 2.
+- Agents with a valid Round 2 output take part, and may rebut only those claims.
+- The contested claims and C after Round 2 are stored on the verdict row.
+
+*Both debate rounds*
+- Rounds 2 and 3 have web fetch but no web search. A number from the web still needs a page fetched in that response.
+- Calc and DCF results persist per agent across rounds, so Round 1 ids stay citable.
+- The system prompt and tools are the same in every round; the round brief goes in the user turn, so the pack's cache entry is reused.
+- A changed score needs `score_change_reason`, number-checked like everything else. The old score and the size of the change are exempt.
+
+*Chair* (`chair.py`)
+- The Chair gets the verdict exactly as the page shows it, and the agents' final outputs.
+- Code rejects:
+  - a summary that doesn't name the computed action;
+  - any number not in the verdict (with its roundings, and K and Q as percentages) or in the number-checked parts of the agents' final outputs. Numbers in `would_change_my_mind` and `risks` are never checked, so they don't count.
+- A failing reply is sent back once. If it fails again, the verdict is stored with `chair_status` INVALID and no summary.
+- The Chair doesn't write the disclaimer; the page shows it under every verdict.
+
+*Storage*
+- Migration 0014 adds `council_verdicts`, `council_claim_labels` and `council_peer_labels`.
+- One verdict row per run holds:
+  - every number;
+  - the weights and v;
+  - the inputs used per analyst (round, s, c, f) and the advocates' final scores;
+  - D and C after Round 2, and the contested claims;
+  - the Chair text and status;
+  - the run's cost.
+- All three tables are append-only, with the same triggers as the Phase 3 audit tables.
+
+*Page* (`/stock/[isin]`, `GET /council/{isin}/latest`, `GET /council/runs/{run_id}`)
+- Server-rendered. Tabs use `?tab=` and the agent cards use `<details>`, so the page needs no client JavaScript.
+- Rebuttals are shown with real agent names (the anonymity is for the agents, not the owner), the claim they attack, both verifier labels and the rebutter's score move.
+- Top 3 bull and bear points: final key points not marked false, verified first, analysts before advocates, then by w × c.
+- "What would flip it" shows two things:
+  - the band edges C would have to cross (`aggregate.flip_points`, display only, unit-tested against `action_for`);
+  - the first would-change-my-mind item of the three analysts with the largest v.
+- The header shows 1D and 1Y price changes on split-adjusted closes (no dividends), labelled as past moves.
+- The historical analog waits for the Phase 7 backtest. Re-run and Watchlist are disabled until Phase 6.
+- In publish mode the allocation row is hidden.
 
 ### Phase 6: Nightly pipeline, cost caps, audit
 

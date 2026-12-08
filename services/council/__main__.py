@@ -1,6 +1,8 @@
 """`make council ISIN=...` and `make council ARGS="<command> ..."`.
 
-run          one Round 1 council run (all seven agents, in parallel) on the standard API
+run          one full council run: Round 1, verifier, Round 2, Round 3 if split, verdict,
+             Chair (standard API; budget-capped)
+round1       Round 1 only (all seven agents, or --agent), no debate and no verdict
 eval         Round 1 on the 10 fixed eval stocks; writes a per-agent report (costs money)
 pack         build and print a stock's data pack, its hash and size; free, no API call
 ir-domain    set a stock's investor-relations domain (added to the search allowlist)
@@ -23,15 +25,12 @@ from services.config import Settings, get_settings
 from services.council import eval as evaluation
 from services.council.agent import COUNCIL, MessagesAPI, run_council
 from services.council.datapack import build_pack
-from services.council.schemas import AgentId
+from services.council.orchestrator import run_full
+from services.council.schemas import AGENT_NAMES, DISCLAIMER, AgentId
 from services.db import connect
 from services.llm.costs import BudgetExceeded, Usage, check_budget, cost_usd, record_usage
 from services.money import ist_date
 
-DISCLAIMER = (
-    "Personal research output. Not investment advice. Not from a SEBI-registered Research "
-    "Analyst or Investment Adviser."
-)
 TOOL_VERSIONS = (
     ("web_search", "web_search_20250305"),
     ("web_search", "web_search_20260209"),
@@ -70,6 +69,49 @@ def cmd_pack(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
 
 
 def cmd_run(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    settings = get_settings()
+    api = cast(MessagesAPI, client(settings).beta.messages)
+    run = run_full(
+        conn,
+        api,
+        settings,
+        a.isin.upper(),
+        _as_of(a),
+        now=_now,
+        profile=a.profile,
+        max_round=a.max_round,
+    )
+    print(f"run {run.run_id}  pack {run.pack.sha256[:16]}  rounds {max(run.rounds)}")
+    for agent_id in COUNCIL:
+        moves = [
+            f"R{n} {r.opinion.score:+d}" if r.opinion else f"R{n} {r.status}"
+            for n, results in sorted(run.rounds.items())
+            for r in results
+            if r.agent_id == agent_id
+        ]
+        print(f"  {AGENT_NAMES[agent_id]:24} {'  ->  '.join(moves)}")
+    false = sum(x.label == "false" for x in run.labels)
+    print(f"\nverifier: {len(run.labels)} claims labelled, {false} false")
+    v = run.verdict
+    if run.round2_dispersion is not None:
+        print(f"D after Round 2: {run.round2_dispersion:.2f}")
+    print(f"\nVERDICT {v.action}  ({v.analysts_counted} of 5 analysts counted)")
+    if v.conviction is not None:
+        print(
+            f"  conviction {v.conviction:+.2f}  dispersion {v.dispersion:.2f}  "
+            f"consensus {v.consensus:.3f}  confidence {v.confidence:.3f}  "
+            f"max allocation {v.allocation_pct:.2f}%"
+        )
+    if v.advocate_gap is not None:
+        print(f"  advocate gap {v.advocate_gap:+.0f}")
+    if run.chair.summary:
+        print(f"\nChair: {run.chair.summary}\nDissent: {run.chair.dissent}")
+    else:
+        print(f"\nChair summary unavailable ({run.chair.status}): {'; '.join(run.chair.errors)}")
+    print(f"\ncost ${run.cost_usd:.4f}\n\n{DISCLAIMER}")
+
+
+def cmd_round1(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
     settings = get_settings()
     api = cast(MessagesAPI, client(settings).beta.messages)
     agents = cast(list[AgentId], a.agent or list(COUNCIL))
@@ -213,13 +255,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("run", help="one council run")
+    s = sub.add_parser("run", help="one full council run, with debate and verdict")
+    s.add_argument("--isin", required=True)
+    s.add_argument("--as-of")
+    s.add_argument("--profile", help="a saved Weights Studio profile (default presets.yaml)")
+    s.add_argument("--max-round", type=int, choices=[1, 2, 3], default=3)
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("round1", help="Round 1 only, no debate or verdict")
     s.add_argument("--isin", required=True)
     s.add_argument("--as-of")
     s.add_argument(
         "--agent", action="append", choices=list(COUNCIL), help="repeat to pick; default all"
     )
-    s.set_defaults(fn=cmd_run)
+    s.set_defaults(fn=cmd_round1)
     s = sub.add_parser("eval", help="Round 1 on the fixed eval stocks (costs money)")
     s.add_argument("--as-of")
     s.add_argument("--stocks", default=str(evaluation.EVAL_STOCKS_PATH))

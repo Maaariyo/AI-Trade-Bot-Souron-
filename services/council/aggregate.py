@@ -95,6 +95,38 @@ def action_for(c: float, k: float) -> Action:
     return "AVOID" if k >= STRONG_K else "REDUCE"
 
 
+@dataclass(frozen=True)
+class FlipPoint:
+    """C crossing `at` (moving `direction`) changes the action to `action`, K unchanged."""
+
+    direction: Literal["up", "down"]
+    at: float
+    action: Action
+
+
+def flip_points(c: float, k: float) -> list[FlipPoint]:
+    """The nearest band edges above and below C, for "what would flip it". Display only:
+    the action itself always comes from `action_for`. Empty when K < 0.5, since no C
+    changes NO CONSENSUS."""
+    if k < NO_CONSENSUS_BELOW:
+        return []
+    now = action_for(c, k)
+    out: list[FlipPoint] = []
+    # Up: ACCUMULATE and BUY start at their edge; leaving REDUCE or AVOID needs C above it.
+    for edge in (AVOID_AT, REDUCE_AT, ACCUMULATE_AT, BUY_AT):
+        probe = edge if edge > 0 else math.nextafter(edge, math.inf)
+        if probe > c and (after := action_for(probe, k)) != now:
+            out.append(FlipPoint("up", edge, after))
+            break
+    # Down: REDUCE and AVOID start at their edge; leaving ACCUMULATE or BUY needs C below it.
+    for edge in (BUY_AT, ACCUMULATE_AT, REDUCE_AT, AVOID_AT):
+        probe = edge if edge < 0 else math.nextafter(edge, -math.inf)
+        if probe < c and (after := action_for(probe, k)) != now:
+            out.append(FlipPoint("down", edge, after))
+            break
+    return out
+
+
 def allocation_pct(
     action: Action, c: float, sigma_stock: float | None, params: AllocationParams
 ) -> float:

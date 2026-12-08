@@ -286,9 +286,15 @@ def validate(
     pack: PackIndex,
     calcs: Mapping[str, float | Sequence[float]],
     sources: Sources,
+    round_no: int = 1,
+    prior_score: int | None = None,
 ) -> Validation:
+    """Rules 1-5. In Rounds 2 and 3 the score-change reason is required and number-checked
+    like the thesis; the agent's previous score is exempt there."""
     v = Validation()
     exempt = [float(out.score), out.confidence, out.confidence * 100, float(out.horizon_months)]
+    if prior_score is not None:
+        exempt += [float(prior_score), float(abs(out.score - prior_score))]
     for sc in out.scenarios or []:
         exempt += [sc.probability, sc.probability * 100]
 
@@ -310,6 +316,16 @@ def validate(
     _check_text(out.thesis, all_support, exempt, "thesis", v.errors)
     for sc in out.scenarios or []:
         _check_text(sc.thesis, all_support, exempt, f"{sc.name} scenario", v.errors)
+    if round_no >= 2:
+        reason = (out.score_change_reason or "").strip()
+        if not reason:
+            v.errors.append(
+                "score_change_reason is required from Round 2: say why you kept or changed "
+                "your score"
+            )
+        _check_text(reason, all_support, exempt, "score_change_reason", v.errors)
+    elif out.rebuttals or out.score_change_reason:
+        v.errors.append("Round 1 is blind: no rebuttals and no score change")
 
     # Rule 3.
     band = stance_for(out.score)

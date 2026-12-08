@@ -27,15 +27,11 @@ from psycopg.rows import TupleRow
 
 from services.config import Settings
 from services.council.agent import COUNCIL, AgentResult, MessagesAPI, run_council
-from services.council.schemas import AgentId
+from services.council.schemas import DISCLAIMER, AgentId
 from services.llm.costs import Usage
 
 EVAL_STOCKS_PATH = Path(__file__).parent / "eval_stocks.yaml"
 NOT_INVALID = ("VALID", "BUDGET")  # BUDGET is the cap's doing, not the agent's
-DISCLAIMER = (
-    "Personal research output. Not investment advice. Not from a SEBI-registered Research "
-    "Analyst or Investment Adviser."
-)
 
 
 def load_symbols(path: Path = EVAL_STOCKS_PATH) -> list[str]:

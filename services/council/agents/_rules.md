@@ -25,6 +25,7 @@ Return one JSON object in the given schema:
 - `risks`: at least one.
 - `would_change_my_mind`: at least one specific, observable development.
 - `data_gaps`: what you couldn't check.
-- `scenarios`, `rebuttals`, `score_change_reason`: null unless your instructions say otherwise.
+- `scenarios`: null unless your instructions say otherwise.
+- `rebuttals` and `score_change_reason`: only from Round 2, as that round's instructions say. Their numbers follow the same evidence rules.
 
-This is personal research for one investor, not investment advice. Round 1 is blind: you have not seen any other agent's view, and you should not guess at them.
+This is personal research for one investor, not investment advice. In Round 1 you work blind: you have not seen any other agent's view, and you should not guess at them.

@@ -11,7 +11,7 @@ DATABASE_URL ?= postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:543
 TEST_DATABASE_URL ?= $(DATABASE_URL)
 
 .DEFAULT_GOAL := help
-.PHONY: help deps dev up down logs db-up migrate test test-py test-web lint fmt \
+.PHONY: help deps dev up down logs db-up migrate test test-py test-role test-web lint fmt \
         ingest guidance screen council nightly
 
 help: ## List the targets
@@ -54,6 +54,9 @@ test-py: db-up .venv
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' uv run pytest
 	uv run pytest tests/test_aggregate.py -q --cov=services.council.aggregate --cov-branch --cov-fail-under=100
 
+test-role: db-up .venv ## Run pytest as the restricted runtime role (no UPDATE/DELETE on audit rows)
+	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' TEST_DB_ROLE=nivesh_app uv run pytest -q
+
 test-web: $(WEB)/node_modules
 	npm --prefix $(WEB) test
 
@@ -80,5 +83,5 @@ screen: .venv ## Compute today's factors and print the ranking: make screen ARGS
 council: .venv ## One council run: make council ISIN=INE000X01010 (or ARGS="pack --isin ...")
 	uv run python -m services.council $(if $(ARGS),$(ARGS),$(if $(ISIN),run --isin $(ISIN),--help))
 
-nightly: ## Full nightly pipeline on the Batches API (Phase 6)
-	@echo "make nightly: not implemented yet (Phase 6, docs/SPEC.md section 11)"; exit 1
+nightly: .venv ## Full nightly pipeline on the Batches API: make nightly ARGS="--dry-run" (or --standard)
+	uv run python -m services.worker.nightly $(ARGS)

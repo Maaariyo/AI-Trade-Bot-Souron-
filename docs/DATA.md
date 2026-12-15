@@ -136,7 +136,7 @@ make ingest ARGS="fundamentals --file fundamentals.csv --source <vendor>"
 
 ## 7. Watchlist and news
 
-Until the Weights Studio lands (Phase 2), add watchlist stocks with SQL:
+Add watchlist stocks with the Watchlist button on `/stock/<ISIN>`, or with SQL:
 
 ```bash
 docker compose exec db psql -U nivesh -d nivesh -c "INSERT INTO watchlist (isin) VALUES ('INE002A01018')"
@@ -172,6 +172,24 @@ A full run stores one verdict row and prints each agent's score move, the verifi
 The eval stocks are in `services/council/eval_stocks.yaml`, by NSE symbol. A symbol with no single ACTIVE security is reported, not guessed. The report goes to `docs/eval/round1-<as_of>.md`. It has per-agent tokens (thinking included), searches, cost, time and served model, a score matrix, and 20 sampled outputs to tick for the lens check. The eval stops after the first stock on which an agent hits a budget cap. On the Standard setup the v1 assumptions put Round 1 at about $0.30 a stock (roughly $0.14 for the Deep Reasoner, $0.14 of searches, a few cents of Haiku tokens), so about $3 for the 10 stocks. Heavy Deep Reasoner thinking could double that; the eval measures the real figure.
 
 Budget caps (`BUDGET__*`) are checked before every call. `KILL_SWITCH=true` stops every LLM call. `COUNCIL__SETUP` sets the model mix: `premium`, `standard` (the default, with Management on Haiku) or `lean`.
+
+## 9. Nightly pipeline and queue (Phase 6)
+
+The worker runs the nightly pipeline on weekdays at 23:15 IST: token check, prices, news, screen, council list, then the council on the Batches API. Batches not back by 06:00 IST finish on the standard API. To run it by hand:
+
+```bash
+make nightly ARGS="--dry-run"     # free: token check, ingest, screen, the list and admission; no LLM calls
+make nightly                      # the paid run, on the Batches API
+make nightly ARGS="--standard"    # the same on the standard API (about twice the price, no batch wait)
+```
+
+The list is the watchlist, then stocks with a material filing in the last 30 hours, then the top 50 of the screen. Admission takes as many stocks as 90% of the day's and the month's remaining budget covers. The rest are deferred, and the dashboard shows a cost-cap alert. `/settings` shows tonight's capacity. With the default $25 a day at the $0.60 a stock pre-launch estimate, that is about 37 stocks; set `BUDGET__PER_DAY_USD=47` or more for 70.
+
+Re-runs: the Re-run button on `/stock/<ISIN>` or the form on `/runs` queues one stock; the worker runs it within a minute on the standard API. `/settings` turns the kill switch on (and off, unless `.env` has it on), lowers caps, and pauses the nightly run; every change is logged.
+
+Database roles. Compose migrates as the Postgres owner and runs the api and worker as `nivesh_svc` (`APP_DB_USER`, `APP_DB_PASSWORD`), a member of `nivesh_app`, which can't UPDATE, DELETE or TRUNCATE audit rows. Change `APP_DB_PASSWORD` on any machine but your laptop. Tools you run on the host use `DATABASE_URL` from `.env` (the owner) and run `make migrate` first.
+
+Kite as the price source (`PRICE_SOURCE=kite`): log in from `/settings` each trading day before 23:00 IST, or the night is skipped with an alert. Set `PUBLIC_API_URL` for the web container if the API isn't at http://localhost:8000 in your browser.
 
 ## Phase 1 done-when: status
 

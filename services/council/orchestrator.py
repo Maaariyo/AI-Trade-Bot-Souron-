@@ -13,6 +13,10 @@ f, the false share, comes from the verifier's labels on the final output's key p
 Points carried unchanged from an earlier round keep their earlier label.
 
 Weights come from presets.yaml, or from a saved Weights Studio profile.
+
+Outcome (Phase 6). Every run ends with one append-only council_run_outcomes row:
+completed (verdict stored), aborted (a call would have passed a budget cap, so the run
+stops and stores no verdict: CLAUDE.md rule 7), or failed (an unexpected error).
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -37,6 +41,7 @@ from services.council.agent import (
 from services.council.aggregate import AnalystInput, aggregate
 from services.council.datapack import DataPack
 from services.council.schemas import ADVOCATES, ANALYSTS, AgentId, Verdict
+from services.council.transport import Transport
 from services.council.validator import Sources
 from services.council.verifier import (
     Claim,
@@ -64,6 +69,33 @@ class FullRun:
     cost_usd: Decimal
     round2_conviction: float | None = None
     contested: list[debate.Point] = field(default_factory=list)
+
+
+class RunAborted(Exception):
+    """A budget cap stopped the run; no verdict was stored."""
+
+    def __init__(self, run_id: int, reason: str, cost_usd: Decimal) -> None:
+        super().__init__(f"run {run_id} aborted: {reason}")
+        self.run_id = run_id
+        self.reason = reason
+        self.cost_usd = cost_usd
+
+
+def record_outcome(
+    ctx: RunContext, status: str, reason: str | None = None, *, at: datetime | None = None
+) -> None:
+    ctx.conn.execute(
+        "INSERT INTO council_run_outcomes (run_id, status, reason, cost_usd, finished_at) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (ctx.run_id, status, reason, ctx.spent_usd, at or ctx.now()),
+    )
+
+
+def _check_budget_stop(ctx: RunContext, stage: str) -> None:
+    if ctx.budget_stop is not None:
+        reason = f"budget cap during {stage}: {ctx.budget_stop}"
+        record_outcome(ctx, "aborted", reason)
+        raise RunAborted(ctx.run_id, reason, ctx.spent_usd)
 
 
 def analyst_weights(conn: psycopg.Connection[TupleRow], profile: str | None) -> dict[str, float]:
@@ -141,7 +173,7 @@ def _verify_round(
 
 def run_full(
     conn: psycopg.Connection[TupleRow],
-    api: MessagesAPI,
+    api: MessagesAPI | Transport,
     settings: Settings,
     isin: str,
     as_of: date,
@@ -149,19 +181,43 @@ def run_full(
     now: Callable[[], datetime],
     profile: str | None = None,
     max_round: int = 3,
+    on_start: Callable[[int], None] = lambda run_id: None,
 ) -> FullRun:
+    """One full council run. Raises RunAborted if a budget cap stops it. `on_start` gets
+    the run id as soon as the run row exists."""
     if not 1 <= max_round <= 3:
         raise ValueError("max_round must be 1, 2 or 3")
     weights = analyst_weights(conn, profile)
     agents: list[AgentId] = list(COUNCIL)
     ctx = open_run(conn, api, settings, isin, as_of, agents, now=now)
+    on_start(ctx.run_id)
+    try:
+        run = _run(ctx, agents, weights, profile, max_round)
+    except RunAborted:
+        raise
+    except Exception as exc:
+        record_outcome(ctx, "failed", f"{type(exc).__name__}: {exc}"[:2000])
+        raise
+    record_outcome(ctx, "completed")
+    return run
+
+
+def _run(
+    ctx: RunContext,
+    agents: list[AgentId],
+    weights: dict[str, float],
+    profile: str | None,
+    max_round: int,
+) -> FullRun:
     sources: dict[tuple[str, int], Sources] = {}
     book = EvidenceBook(ctx.pack.data, tool_record_lookup(ctx), sources)
 
     round1 = run_round(ctx, agents)
+    _check_budget_stop(ctx, "Round 1")
     rounds: dict[int, list[AgentResult]] = {1: round1}
     sources.update({(r.agent_id, 1): r.sources for r in round1})
     labels = _verify_round(ctx, round1, 1, book, [])
+    _check_budget_stop(ctx, "the Round 1 verifier")
     by_agent1 = {r.agent_id: r for r in round1}
 
     round2_d: float | None = None
@@ -171,11 +227,13 @@ def run_full(
         record = tool_record_lookup(ctx)
         plan2 = debate.round2(ctx, round1, labels, weights, record, agents)
         round2 = run_round(ctx, [a for a in agents if a in plan2.briefs], 2, plan2.briefs)
+        _check_budget_stop(ctx, "Round 2")
         rounds[2] = round2
         sources.update({(r.agent_id, 2): r.sources for r in round2})
         labels += _verify_round(
             ctx, round2, 2, book, labels, lambda v: plan2.attacked(v, by_agent1)
         )
+        _check_budget_stop(ctx, "the Round 2 verifier")
         interim = compute_verdict(ctx, latest_valid(rounds), labels, weights)
         round2_d, round2_c = interim.dispersion, interim.conviction
         if (
@@ -189,15 +247,18 @@ def run_full(
             )
             contested = plan3.contested
             round3 = run_round(ctx, [a for a in agents if a in plan3.briefs], 3, plan3.briefs)
+            _check_budget_stop(ctx, "Round 3")
             rounds[3] = round3
             sources.update({(r.agent_id, 3): r.sources for r in round3})
             labels += _verify_round(
                 ctx, round3, 3, book, labels, lambda v: plan2.attacked(v, by_agent1)
             )
+            _check_budget_stop(ctx, "the Round 3 verifier")
 
     finals = latest_valid(rounds)
     verdict = compute_verdict(ctx, finals, labels, weights)
     summary = chair.write(ctx, verdict, finals, labels, max(rounds))
+    _check_budget_stop(ctx, "the Chair")
     run = FullRun(
         ctx.run_id,
         ctx.pack,

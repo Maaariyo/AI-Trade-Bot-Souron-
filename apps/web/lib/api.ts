@@ -37,15 +37,15 @@ export async function apiPost(
 }
 
 export async function apiSend<T>(
-  method: "POST" | "PUT",
+  method: "POST" | "PUT" | "DELETE",
   path: string,
-  body: unknown,
+  body?: unknown,
 ): Promise<{ ok: true; data: T } | { ok: false; detail: string }> {
   try {
     const res = await fetch(`${API_URL}${path}`, {
       method,
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) {

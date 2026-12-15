@@ -643,7 +643,7 @@ Read CLAUDE.md and docs/SPEC.md. Implement verifier.py (labels each key claim ve
   - the band edges C would have to cross (`aggregate.flip_points`, display only, unit-tested against `action_for`);
   - the first would-change-my-mind item of the three analysts with the largest v.
 - The header shows 1D and 1Y price changes on split-adjusted closes (no dividends), labelled as past moves.
-- The historical analog waits for the Phase 7 backtest. Re-run and Watchlist are disabled until Phase 6.
+- The historical analog waits for the Phase 7 backtest. Re-run and Watchlist arrived in Phase 6.
 - In publish mode the allocation row is hidden.
 
 ### Phase 6: Nightly pipeline, cost caps, audit
@@ -653,6 +653,61 @@ Read CLAUDE.md and docs/SPEC.md. Implement verifier.py (labels each key claim ve
 ```
 Read CLAUDE.md and docs/SPEC.md. Implement make nightly as APScheduler jobs: token check -> ingest -> screen -> council list (top 50 + watchlist + event-triggered) -> Round 1 batch -> verifier -> Round 2 batch -> conditional Round 3 -> aggregate -> store. Use the Message Batches API with the 1-hour cache lifetime; if a batch is not back by 06:00 IST, finish on the standard API. Enforce per-run, per-day and per-month $ caps before every call. Make audit rows append-only at the database level (revoke UPDATE and DELETE). Build /runs, /audit, Connect Kite and the kill switch in /settings.
 ```
+
+**As built (15 Dec 2026).** Built and tested against a fake Claude API and a fake Batches API; no live call has been made yet. The done-when holds in tests:
+- a 70-stock nightly finishes inside its cap with no holds left, and all 70 verdicts pass `audit.missing_parts`;
+- a run with no Kite session is skipped with a `nightly_skipped` alert and makes no LLM call. The CLI, run against a seeded database as the runtime role, did the same.
+
+**Flag: the default caps don't cover 70 stocks.** At the `.env.example` cap of $25 a day and the pre-launch estimate of $0.60 a stock, admission takes about 37 stocks a night (Settings shows the number). 70 stocks need about $47 a day or a shorter list. Section 12's table puts 70 stocks a day at about $28 on batch; after 10 completed batch runs, admission switches to the measured mean, so the first real week settles which figure holds.
+
+*Pipeline* (`services/worker/nightly.py`, weekdays 23:15 IST, after the last price retry at 23:00)
+- **Steps:** the nightly switch, token, prices, news, screen, council list, kill switch, API key, orphan reconcile, admission, then the council. Each step is recorded in `nightly_runs.steps`.
+- **Prices:** the price job must have succeeded that day, or the run is skipped with an alert.
+- **Council list:** the watchlist first, then event-triggered stocks, then the top N of the screen.
+  - Event-triggered means a filing in the last 30 hours whose category or title matches results, board meeting, pledge, auditor or rating; at most 20 such stocks.
+  - Stocks with a verdict for today are dropped, and the list is capped at `max_stocks` (80).
+- **Admission:** the stocks that fit 90% of the smaller of the day's and the month's room, after spend and every hold, at the expected cost per stock. The rest are deferred, recorded on the run, and raise a `cost_cap_hit` alert; the run ends `partial`.
+- **Council:** up to 40 stocks run at once, each a `council_requests` row with its run, outcome and detail.
+- **Dry run:** `make nightly ARGS=--dry-run` lists and admits without calling the API.
+
+*Batches* (`services/council/batch.py`)
+- Each stock keeps its own agent loop. In batch mode a call parks in a shared gateway, which submits whatever has gathered as one Message Batch: once calls stop arriving for `gather_s`, or the oldest has waited `max_gather_s`.
+- So Round 1, the verifier, Round 2, Round 3 and the Chair of all stocks flow through the same stream, and a tool turn joins the next batch. A batch request can't carry `fallbacks` or per-request betas, so requests are grouped by betas.
+- The pack's cache breakpoint uses `ttl: "1h"`. 1-hour writes are priced at 2× input and batch tokens at half price.
+- **Deadline:** at 06:00 IST, calls not yet submitted go to the standard API, and batches in flight are cancelled; results that finished first are used. A handed-back call is logged, then sent again after a fresh budget check at standard prices.
+- **Errors:**
+  - `invalid_request_error` fails the agent as a 400 would; expired and server-error results are resent on the standard API.
+  - If a batch's results can't be read 5 polls in a row, or the batch API is unreachable 30 minutes past the deadline, the gateway gives up on it: its undelivered calls are resent, and a hold for the batch's full estimate keeps counting against the caps.
+  - The batch stays `submitted`. `reconcile_orphans` later records what it billed for results no call received, then releases the hold. A crashed run's batches are settled the same way.
+
+*Budget* (`services/llm/costs.py`)
+- Every call reserves its worst-case estimate in `llm_holds` under an advisory lock before it is sent, so concurrent stocks, threads and processes see each other's spend in flight. The hold is released when the call is billed.
+- The per-run cap counts the run's spend plus its holds. The day and month caps count all spend and every unexpired hold, plus uncollected guidance batches.
+- `.env` caps are ceilings. `/settings` can only lower them (`app_settings`), and the kill switch is on if either `.env` or Settings says so.
+- The first refusal stops the run: later calls fail fast, the run ends `aborted` in `council_run_outcomes` with no verdict, and agents already mid-loop stop at their next call.
+
+*Append-only at the database level*
+- Migrations grant DML to a NOLOGIN role `nivesh_app`, then revoke UPDATE, DELETE and TRUNCATE on every table with the `forbid_audit_change` trigger, and all writes on `schema_migrations`.
+- With `APP_DB_PASSWORD` set, migrate creates the login role `APP_DB_USER` (default `nivesh_svc`) inside it.
+- Compose runs migrations as the owner (`MIGRATION_DATABASE_URL`) and the api and worker as `nivesh_svc`.
+- `make test-role` runs the whole pytest suite as `nivesh_app`. The triggers stay as a second layer.
+
+*Queue* (`services/worker/queue.py`, every minute)
+- Re-runs from `/runs` or the Stock Council page, one open request per stock, on the standard API.
+- With the kill switch on, requests wait in the queue.
+- At startup, the worker marks requests running for over 3 hours, and nightly runs open for over 12, as failed.
+
+*Screens*
+- `/runs`: the queue, nightly runs with their steps and deferrals, and per-run detail (status per agent and round; tokens, cache reads, searches, fetches and $; requested and served model, effort, stop reason, batch and error per call), plus a re-run form.
+- `/audit`: read only. Pack hash, prompt hashes, models, raw outputs, verifier and peer labels, calc calls, a completeness check, and a JSON export of every stored row.
+- `/settings`: the kill switch, caps, nightly pause, schedules, tonight's capacity, Connect Kite (a link to the API's `/kite/login`; you log in yourself), whether each key is set (never the key), the mode, and a log of changes.
+- The dashboard shows alerts, a Connect Kite banner when Kite is the price source and has no session, the kill-switch state and the last nightly run. Re-run and Watchlist work on the Stock Council page.
+
+*Known limits*
+- **Wall-clock time:** one stock's council is about 8 sequential turns (Round 1 tool turns, the verifier, Round 2, Round 3, the Chair), so the night takes about 8 batch turnarounds. Fast batches finish well before 06:00; slow ones push the later rounds onto the standard API at twice the price.
+- **Crashes:** a crash loses the in-flight conversations; only their spend is recovered.
+- **No login on the API:** compose binds it to 127.0.0.1, and it must not be exposed.
+- **Not built yet:** the dashboard's index panels, sector heatmap and today's verdicts.
 
 ### Phase 7: Track record and calibration
 

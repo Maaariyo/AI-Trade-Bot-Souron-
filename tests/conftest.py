@@ -21,9 +21,14 @@ def pg_url() -> str:
     return url
 
 
+# TEST_DB_ROLE=nivesh_app runs the code under test as the runtime role: migrations run as
+# the owner, then `db` and every connection opened from `schema_url` switch to the role.
+ROLE = os.environ.get("TEST_DB_ROLE")
+
+
 @pytest.fixture
-def schema_url(pg_url: str) -> Iterator[str]:
-    """A connection URL pinned to a fresh, throwaway schema."""
+def owner_url(pg_url: str) -> Iterator[str]:
+    """A connection URL pinned to a fresh, throwaway schema, as the owner."""
     schema = f"test_{uuid.uuid4().hex[:12]}"
     with connect(pg_url) as admin:
         admin.execute(f'CREATE SCHEMA "{schema}"')
@@ -34,8 +39,14 @@ def schema_url(pg_url: str) -> Iterator[str]:
 
 
 @pytest.fixture
-def schema_conn(schema_url: str) -> Iterator[psycopg.Connection[TupleRow]]:
-    conn = connect(schema_url)
+def schema_url(owner_url: str) -> str:
+    """The schema's URL for the code under test (the runtime role under TEST_DB_ROLE)."""
+    return f"{owner_url}%20-crole%3D{ROLE}" if ROLE else owner_url
+
+
+@pytest.fixture
+def schema_conn(owner_url: str) -> Iterator[psycopg.Connection[TupleRow]]:
+    conn = connect(owner_url)
     conn.autocommit = True
     try:
         yield conn
@@ -50,4 +61,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def db(schema_conn: psycopg.Connection[TupleRow]) -> psycopg.Connection[TupleRow]:
     """An autocommit connection to a throwaway schema with every migration applied."""
     apply_migrations(schema_conn)
+    if ROLE:
+        schema_conn.execute(f'SET ROLE "{ROLE}"')
     return schema_conn

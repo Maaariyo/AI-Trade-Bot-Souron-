@@ -9,10 +9,12 @@ import copy
 import json
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 from anthropic.types.beta import BetaMessage
+from anthropic.types.beta.messages import BetaMessageBatchIndividualResponse
 
 from services.council.agent import COUNCIL, jsonable, prompt_text
 from services.council.schemas import stance_for
@@ -352,3 +354,138 @@ def chair_reply(extra: str = "") -> Step:
         return msg([text(json.dumps({"summary": summary, "dissent_note": dissent}))], model=SONNET)
 
     return reply
+
+
+# --- A stateless council and a fake Batches API (Phase 6) ---------------------------------------
+
+
+def council_reply(scores: Mapping[str, int] = SCORES) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Answers any council call from the request alone, so one fake can serve many
+    concurrent runs in any order: Round 1 opinions (the Deep Reasoner uses its tools
+    first), debate replies that keep the score and rebut what the brief forces, verifier
+    labels and the Chair. With the default scores Round 3 never runs."""
+    verifier, chair = verifier_reply(), chair_reply()
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        agent = HEADINGS[request["system"][0]["text"].splitlines()[0]]
+        model = SONNET if agent in ("deep_reasoner", "chair") else HAIKU
+        if agent == "verifier":
+            return verifier(request)  # type: ignore[operator]
+        if agent == "chair":
+            return chair(request)  # type: ignore[operator]
+        if "cross-examination" in brief_of(request):
+            return debate_reply(model=model)(request)  # type: ignore[operator]
+        if agent != "deep_reasoner":
+            return msg([text(plain(scores[agent]))], thinking=400)
+        last = request["messages"][-1]["content"]
+        if isinstance(last, list) and any(b.get("type") == "tool_result" for b in last):
+            return deep_final(request)
+        return msg(
+            [
+                tool_use(dcf.REVERSE_DCF, RATES, "toolu_r"),
+                tool_use(dcf.SCENARIOS, SCENARIO_RATES, "toolu_s"),
+            ],
+            "tool_use",
+            model=SONNET,
+            thinking=9_000,
+        )
+
+    return reply
+
+
+class StatelessAPI:
+    """`client.beta.messages` with `create` and `batches`, answering by `reply`."""
+
+    def __init__(
+        self,
+        reply: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        batches: "FakeBatches | None" = None,
+    ) -> None:
+        self.reply = reply or council_reply()
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        self.batches = batches or FakeBatches()
+        self.batches.api = self
+
+    def create(self, **kwargs: Any) -> BetaMessage:
+        request = copy.deepcopy(jsonable(kwargs))
+        with self.lock:
+            self.requests.append(request)
+        return BetaMessage.model_validate(self.reply(request))
+
+
+Outcome = Callable[[str, dict[str, Any]], str]
+
+
+class FakeBatches:
+    """`client.beta.messages.batches`. A batch ends at the first retrieve unless `hold` is
+    set (then only once cancelled). `outcome(custom_id, params)` picks each result:
+    succeeded, expired, errored (server) or invalid (invalid_request_error)."""
+
+    def __init__(self, *, hold: bool = False, outcome: Outcome | None = None) -> None:
+        self.api: StatelessAPI | None = None
+        self.hold = hold
+        self.outcome: Outcome = outcome or (lambda cid, params: "succeeded")
+        self.created: list[dict[str, Any]] = []
+        self.batches: dict[str, dict[str, Any]] = {}
+        self.cancelled: list[str] = []
+        self.lock = threading.Lock()
+        self.fail_create = False
+        # batch id -> how many results stream before the download breaks
+        self.fail_after: dict[str, int] = {}
+
+    def create(self, **kwargs: Any) -> Any:
+        if self.fail_create:
+            raise RuntimeError("batch API down")
+        with self.lock:
+            bid = f"msgbatch_{len(self.batches) + 1:04d}"
+            self.batches[bid] = {"requests": kwargs["requests"], "canceled": False, "done": None}
+            self.created.append(kwargs)
+        return SimpleNamespace(id=bid, processing_status="in_progress")
+
+    def retrieve(self, batch_id: str) -> Any:
+        b = self.batches[batch_id]
+        ended = not self.hold or b["canceled"]
+        counts = {"processing": 0 if ended else len(b["requests"]), "succeeded": 0}
+        return SimpleNamespace(
+            id=batch_id,
+            processing_status="ended" if ended else "in_progress",
+            request_counts=counts,
+        )
+
+    def cancel(self, batch_id: str) -> Any:
+        self.batches[batch_id]["canceled"] = True
+        self.cancelled.append(batch_id)
+        return SimpleNamespace(id=batch_id, processing_status="canceling")
+
+    def results(self, batch_id: str) -> Iterator[Any]:
+        b = self.batches[batch_id]
+        if b["done"] is None:
+            b["done"] = [self._result(r, b["canceled"]) for r in b["requests"]]
+        done: list[Any] = list(b["done"])
+        k = self.fail_after.get(batch_id)
+        if k is None:
+            return iter(done)
+
+        def broken() -> Iterator[Any]:
+            yield from done[:k]
+            raise RuntimeError("results stream broke")
+
+        return broken()
+
+    def _result(self, request: dict[str, Any], canceled: bool) -> Any:
+        cid, params = request["custom_id"], request["params"]
+        kind = "canceled" if canceled and self.hold else self.outcome(cid, params)
+        result: dict[str, Any] = {"type": kind}
+        if kind == "succeeded":
+            assert self.api is not None
+            result["message"] = self.api.create(**params).model_dump(mode="json")
+        elif kind in ("errored", "invalid"):
+            etype = "invalid_request_error" if kind == "invalid" else "api_error"
+            result = {
+                "type": "errored",
+                "error": {"type": "error", "error": {"type": etype, "message": f"{etype} test"}},
+            }
+        return BetaMessageBatchIndividualResponse.model_validate(
+            {"custom_id": cid, "result": result}
+        )

@@ -52,11 +52,9 @@ class AnalystInput:
     false_share: float = 0.0  # f, the share of key claims the verifier marked false
 
 
-def _check(analysts: Sequence[AnalystInput], weights: Mapping[str, float]) -> None:
+def _check_members(members: Sequence[AnalystInput]) -> None:
     seen: set[str] = set()
-    for a in analysts:
-        if a.agent_id not in ANALYSTS:
-            raise ValueError(f"{a.agent_id} is not an analyst; advocates never enter the sums")
+    for a in members:
         if a.agent_id in seen:
             raise ValueError(f"{a.agent_id} appears twice")
         seen.add(a.agent_id)
@@ -66,6 +64,13 @@ def _check(analysts: Sequence[AnalystInput], weights: Mapping[str, float]) -> No
             raise ValueError(f"{a.agent_id}: confidence {a.confidence} outside 0..1")
         if not 0 <= a.false_share <= 1:
             raise ValueError(f"{a.agent_id}: false share {a.false_share} outside 0..1")
+
+
+def _check(analysts: Sequence[AnalystInput], weights: Mapping[str, float]) -> None:
+    for a in analysts:
+        if a.agent_id not in ANALYSTS:
+            raise ValueError(f"{a.agent_id} is not an analyst; advocates never enter the sums")
+    _check_members(analysts)
     missing = [x for x in ANALYSTS if x not in weights]
     if missing:
         raise ValueError(f"no weight for {', '.join(missing)}")
@@ -199,3 +204,25 @@ def aggregate(
         analysts_counted=len(counted),
         weights_used=weights_used,
     )
+
+
+def ablation_conviction(
+    members: Sequence[AnalystInput], weights: Mapping[str, float]
+) -> float | None:
+    """C over any set of council members, for the Phase 7 ablations only: drop one
+    analyst, let the advocates vote, or use Round 1 scores (SPEC section 13).
+
+    The same v and C rules as `aggregate`, including the 3-member minimum (None below
+    it). It returns no action and no verdict, so the advocates still never enter a
+    verdict's sums.
+    """
+    _check_members(members)
+    missing = [m.agent_id for m in members if m.agent_id not in weights]
+    if missing:
+        raise ValueError(f"no weight for {', '.join(missing)}")
+    if any(weights[m.agent_id] <= 0 for m in members):
+        raise ValueError("member weights must be positive")
+    counted = [(v, m.score) for m in members if (v := effective_weight(m, weights[m.agent_id])) > 0]
+    if len(counted) < MIN_ANALYSTS:
+        return None
+    return math.fsum(v * s for v, s in counted) / math.fsum(v for v, _ in counted)

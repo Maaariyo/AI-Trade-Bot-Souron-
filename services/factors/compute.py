@@ -368,15 +368,41 @@ class ScreenRun:
     stocks: int
 
 
+def status_as_of(conn: psycopg.Connection[TupleRow], as_of: date) -> dict[str, tuple[str, str]]:
+    """(status, surveillance) per ISIN from the latest security_status_history row on or
+    before `as_of`, for point-in-time gates in backtests."""
+    rows = conn.execute(
+        "SELECT DISTINCT ON (isin) isin, status, surveillance FROM security_status_history "
+        "WHERE as_of <= %s ORDER BY isin, as_of DESC, source",
+        (as_of,),
+    ).fetchall()
+    return {isin: (status, surveillance) for isin, status, surveillance in rows}
+
+
 def compute_screen(
-    conn: psycopg.Connection[TupleRow], as_of: date, defs: Definitions | None = None
+    conn: psycopg.Connection[TupleRow],
+    as_of: date,
+    defs: Definitions | None = None,
+    *,
+    point_in_time_status: bool = False,
 ) -> tuple[list[StockInput], dict[str, dict[str, float]]]:
+    """Raw factor values and gate inputs for every security as of `as_of`.
+
+    The daily screen uses each security's current status and skips delisted ones. A
+    backtest passes point_in_time_status: every security is considered, with the status
+    and surveillance it had on `as_of`. A security with no history row by then counts as
+    ACTIVE with no surveillance, and the price gates still need it to have traded.
+    """
     defs = defs or load_definitions()
     fields = [f for group in defs.fields.values() for f in group]
     secs = conn.execute(
         "SELECT isin, name, nse_symbol, industry, sector, financial_type, status, surveillance "
-        "FROM securities WHERE status <> 'DELISTED' ORDER BY isin"
+        "FROM securities WHERE %s OR status <> 'DELISTED' ORDER BY isin",
+        (point_in_time_status,),
     ).fetchall()
+    if point_in_time_status:
+        then = status_as_of(conn, as_of)
+        secs = [(*r[:6], *then.get(r[0], ("ACTIVE", "NONE"))) for r in secs]
     prices = load_prices(conn, as_of)
     index = load_index(conn, as_of)
     month_ends = load_month_end_closes(conn, as_of)

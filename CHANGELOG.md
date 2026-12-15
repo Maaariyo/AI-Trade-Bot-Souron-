@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-15 — Phase 7: track record and calibration
+
+Built and tested on the synthetic market with seeded verdicts. Phase 7 makes no LLM call. Until real verdicts exist and finish their first month, `/track-record` will show 0 of 24 dates.
+
+- **Forward evaluation** (`services/backtest/forward.py`, `make track-record`, worker daily at 07:30 IST):
+  - One observation per (ISIN, evaluation date): the latest valid verdict as of the previous close (at most 31 days old, written before the 09:15 open), with S from the screen of the same close.
+  - Entry at the next open; 1-month (primary) and 3-month (secondary) net total returns and excess over the Nifty 500 TRI.
+  - Reports, per date and pooled:
+    - Spearman IC of C and of S on the same names, with the paired t (Newey-West, lag 2, at 3 months);
+    - equal-weight BUY + ACCUMULATE, top-50 factor and TRI baskets;
+    - hit rate and excess by action band;
+    - the Brier score of Q against a base-rate forecast;
+    - pooled logistic calibration of analyst confidence (per analyst after 300 outcomes, reported only);
+    - ablations: council off, drop each analyst, advocates voting, Round 1 only;
+    - the date count against the 24-date bar, with the 12-date stop rule.
+- **Factor backtest** (`services/backtest/factor.py`, `make backtest`, worker Saturdays at 08:00 IST):
+  - Monthly screens recomputed as of each previous close, with status and surveillance as they were then (`compute_screen(point_in_time_status=True)`).
+  - Deciles of S held 1, 3 and 6 months, net of brokerage, STT and 0.2% slippage per side, against the TRI.
+  - Rolling 12-month top-versus-bottom windows against the 60% bar.
+  - Every run carries a survivorship label (D5).
+- **Historical analog** on the Stock Council verdict card: the stock's decile, and the 6-month median and IQR of excess return for that decile, with the 3-month median and the backtest's caveats.
+- **Maths** (`services/backtest/stats.py`, `returns.py`):
+  - rank IC with average ties, the paired t, Newey-West, logistic IRLS, Brier and reliability bins;
+  - the cost model, the evaluation calendar and total returns entered at the open.
+  - `aggregate.ablation_conviction` computes C over any member set for the ablations; it never sets an action, and `aggregate.py` stays at 100% branch coverage.
+- **Storage** (migration 0016): `backtest_runs` and `backtest_observations`, `track_record_runs` and `track_record_observations`. These are derived tables, not audit, and old runs are pruned.
+- **API:** `GET /track-record`, `/track-record/observations` (filters and paging), `/backtest`, `/backtest/analog/{isin}`.
+- **Web:** `/track-record`, which shows the date bar, the primary test, per-date ICs and baskets, bands, calibration, ablations, every verdict with what happened next, and the factor backtest. The disclaimer is shown.
+- `services/factors/profiles.screen_profile` is shared by the nightly list, the backtest and the forward evaluation.
+- **Config:** `TRACK_RECORD__*` (costs, minimum names, verdict age, date bar, schedule, backtest months).
+- **Tests:**
+  - 465 pytest pass, 48 of them new: 17 maths, 9 backtest, 13 forward evaluation, 3 API, 4 ablation, 2 worker. The new integration tests also pass as `nivesh_app`.
+  - 38 vitest pass, 8 new.
+  - A browser check against a seeded database found 74px of horizontal scroll at phone width, which is now fixed, and no console errors.
+- **Flags:**
+  - Survivorship bias, because there is no delisted history.
+  - Industry, sector and lender type are today's values, not point in time.
+  - Backtest runtime on the real universe is unmeasured.
+  - Brokerage defaults to Zerodha's nil delivery rate.
+
 ## 2026-12-15 — Phase 6: nightly pipeline, cost caps, audit
 
 Built and tested against a fake Claude API and a fake Batches API. No live call has been made, because no API key is set here.

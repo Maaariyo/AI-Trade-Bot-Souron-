@@ -16,6 +16,7 @@ from services.api.kite import router as kite_router
 from services.api.runs import router as runs_router
 from services.api.scores import router as scores_router
 from services.api.settings import router as settings_router
+from services.api.track_record import router as track_record_router
 from services.api.watchlist import router as watchlist_router
 from services.config import get_settings
 from services.db import connect
@@ -30,6 +31,7 @@ app.include_router(runs_router)
 app.include_router(audit_router)
 app.include_router(settings_router)
 app.include_router(watchlist_router)
+app.include_router(track_record_router)
 
 
 class HealthResponse(BaseModel):

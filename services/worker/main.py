@@ -6,16 +6,22 @@ nightly       weekdays 23:15: token check, ingest, screen, council list, batched
               (services/worker/nightly.py)
 queue         every minute: on-demand council runs on the standard API (queue.py)
 fundamentals  Saturdays 07:30 (Upstox)
+track_record  daily at track_record.refresh_at (07:30): forward evaluation snapshot
+backtest      Saturdays at track_record.backtest_at (08:00): factor backtest and analog
 
 Run with: python -m services.worker.main
 """
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import psycopg
 from apscheduler.schedulers.blocking import BlockingScheduler
+from psycopg.rows import TupleRow
 
+from services.backtest.factor import run_backtest
+from services.backtest.forward import run_track_record
 from services.config import get_settings
 from services.db import connect
 from services.ingest.kite_auth import make_client
@@ -152,6 +158,41 @@ def fundamentals() -> None:
         log.exception("fundamentals job crashed")
 
 
+def _tracked(kind: str, work: Callable[[psycopg.Connection[TupleRow], datetime], str]) -> None:
+    """Run `work` with a job_runs row; a failure is recorded and logged, never raised."""
+    now = datetime.now(UTC)
+    try:
+        with connect() as conn:
+            conn.autocommit = True
+            run_id = start_run(conn, kind, at=now)
+            try:
+                detail = work(conn, now)
+            except Exception as exc:
+                finish_run(conn, run_id, "failed", f"{type(exc).__name__}: {exc}")
+                raise
+            finish_run(conn, run_id, "succeeded", detail)
+    except Exception:
+        log.exception("%s job crashed", kind)
+
+
+def track_record() -> None:
+    """The forward evaluation snapshot /track-record shows (daily, before the open)."""
+
+    def work(conn: psycopg.Connection[TupleRow], now: datetime) -> str:
+        return f"track_record_runs {run_track_record(conn, get_settings(), now=now)}"
+
+    _tracked("track_record", work)
+
+
+def backtest() -> None:
+    """The factor backtest and the verdict card's analog (Saturday morning)."""
+
+    def work(conn: psycopg.Connection[TupleRow], now: datetime) -> str:
+        return f"backtest_runs {run_backtest(conn, get_settings(), now=now)}"
+
+    _tracked("backtest", work)
+
+
 def build_scheduler() -> BlockingScheduler:
     scheduler = BlockingScheduler(timezone=TIMEZONE)
     scheduler.add_job(
@@ -202,6 +243,28 @@ def build_scheduler() -> BlockingScheduler:
         id="fundamentals-sat-0730",
         max_instances=1,
         coalesce=True,
+    )
+    tr = get_settings().track_record
+    scheduler.add_job(
+        track_record,
+        "cron",
+        hour=tr.refresh_at.hour,
+        minute=tr.refresh_at.minute,
+        id="track-record",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+    scheduler.add_job(
+        backtest,
+        "cron",
+        day_of_week="sat",
+        hour=tr.backtest_at.hour,
+        minute=tr.backtest_at.minute,
+        id="backtest-sat",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
     )
     return scheduler
 

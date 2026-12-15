@@ -6,6 +6,7 @@ import { DISCLAIMER } from "@/components/disclaimer";
 import { apiGet } from "@/lib/api";
 import { type CouncilView, TABS, tabOf } from "@/lib/council";
 import { isValidIsin } from "@/lib/isin";
+import type { Analog } from "@/lib/track";
 
 import { CouncilActions } from "./council-actions";
 import { TabBody } from "./tabs";
@@ -42,13 +43,18 @@ async function Council({ params, searchParams }: Props) {
       </div>
     );
   }
+  const analog = await apiGet<Analog>(`/backtest/analog/${isin}?as_of=${view.as_of}`);
   const tab = tabOf(query.tab);
   const base = run ? `?run=${run}&` : "?";
   return (
     <div className="space-y-6">
       <Header view={view} />
       <div className="grid gap-6 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <VerdictCard view={view} watched={watchlist?.some((w) => w.isin === isin) ?? false} />
+        <VerdictCard
+          view={view}
+          watched={watchlist?.some((w) => w.isin === isin) ?? false}
+          analog={analog}
+        />
         <AgentStrip view={view} />
       </div>
       <nav aria-label="Council tabs" className="overflow-x-auto border-b border-line">

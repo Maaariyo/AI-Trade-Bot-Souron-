@@ -17,6 +17,7 @@ import {
   toneOf,
 } from "@/lib/council";
 import { formatIndianNumber, formatIST } from "@/lib/format";
+import { type Analog, analogText } from "@/lib/track";
 
 import { CouncilActions } from "./council-actions";
 
@@ -98,7 +99,16 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-export function VerdictCard({ view, watched }: { view: CouncilView; watched: boolean }) {
+export function VerdictCard({
+  view,
+  watched,
+  analog,
+}: {
+  view: CouncilView;
+  watched: boolean;
+  analog: Analog | null;
+}) {
+  const an = analogText(analog);
   const v = view.verdict;
   const t = actionTone(v.action);
   const d2 = v.round2_dispersion;
@@ -128,7 +138,16 @@ export function VerdictCard({ view, watched }: { view: CouncilView; watched: boo
           {v.rounds}
           {d2 !== null && ` (D after Round 2: ${d2.toFixed(2)}${d2 > 35 ? " > 35" : " ≤ 35"})`}
         </Row>
-        <Row label="Analog">after the Phase 7 backtest</Row>
+        <Row label="Analog">
+          {an.line}
+          {an.note && (
+            <span className="block text-xs text-muted">
+              <Link href="/track-record#backtest" className="hover:text-fg">
+                {an.note}
+              </Link>
+            </span>
+          )}
+        </Row>
       </dl>
       <p className="text-xs text-muted">
         Code computes every number above (services/council/aggregate.py). The advocate gap

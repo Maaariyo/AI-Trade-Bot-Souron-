@@ -52,6 +52,7 @@ test: test-py test-web ## Run pytest (with Postgres) and vitest
 
 test-py: db-up .venv
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' uv run pytest
+	uv run pytest tests/test_aggregate.py -q --cov=services.council.aggregate --cov-branch --cov-fail-under=100
 
 test-web: $(WEB)/node_modules
 	npm --prefix $(WEB) test
@@ -76,8 +77,8 @@ guidance: .venv ## Guidance extraction and review: make guidance ARGS="extract -
 screen: .venv ## Compute today's factors and print the ranking: make screen ARGS="--as-of 2026-11-18"
 	uv run python -m services.factors $(ARGS)
 
-council: ## One council run: make council ISIN=INE000X01010 (Phase 3)
-	@echo "make council ISIN=$(ISIN): not implemented yet (Phase 3, docs/SPEC.md section 11)"; exit 1
+council: .venv ## One council run: make council ISIN=INE000X01010 (or ARGS="pack --isin ...")
+	uv run python -m services.council $(if $(ARGS),$(ARGS),$(if $(ISIN),run --isin $(ISIN),--help))
 
 nightly: ## Full nightly pipeline on the Batches API (Phase 6)
 	@echo "make nightly: not implemented yet (Phase 6, docs/SPEC.md section 11)"; exit 1

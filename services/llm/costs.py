@@ -28,6 +28,8 @@ class Usage:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    web_search_requests: int = 0
+    web_fetch_requests: int = 0
 
     @property
     def prompt_tokens(self) -> int:
@@ -52,6 +54,7 @@ def cost_usd(settings: Settings, model: str, usage: Usage, *, batch: bool) -> De
     ) / MILLION
     if batch:
         total *= Decimal(str(pricing.batch_discount))
+    total += Decimal(usage.web_search_requests) * Decimal(str(pricing.web_search_usd))
     return total.quantize(Decimal("0.000001"))
 
 
@@ -75,15 +78,24 @@ def reserved_usd(conn: psycopg.Connection[TupleRow]) -> Decimal:
 
 
 def check_budget(
-    conn: psycopg.Connection[TupleRow], settings: Settings, estimate_usd: Decimal, *, now: datetime
+    conn: psycopg.Connection[TupleRow],
+    settings: Settings,
+    estimate_usd: Decimal,
+    *,
+    now: datetime,
+    run_spent_usd: Decimal = Decimal(0),
 ) -> None:
-    """Refuse a run over the per-run cap, or one that would pass the daily or monthly cap
-    counting billed spend plus the estimates of batches still in flight."""
+    """Refuse a call that would take its run over the per-run cap (`run_spent_usd` is
+    what the run has already spent), or pass the daily or monthly cap counting billed
+    spend plus the estimates of batches still in flight."""
     if settings.kill_switch:
         raise BudgetExceeded("kill switch is on; no LLM calls")
     run_cap = Decimal(str(settings.budget.per_run_usd))
-    if estimate_usd > run_cap:
-        raise BudgetExceeded(f"per-run cap ${run_cap}: this run could cost ${estimate_usd:.4f}")
+    if run_spent_usd + estimate_usd > run_cap:
+        raise BudgetExceeded(
+            f"per-run cap ${run_cap}: spent ${run_spent_usd:.4f}, "
+            f"this call could add ${estimate_usd:.4f}"
+        )
     today = now.astimezone(IST).date()
     reserved = reserved_usd(conn)
     day_spend = spend_since(conn, _ist_start(today)) + reserved
@@ -117,8 +129,9 @@ def record_usage(
     conn.execute(
         """
         INSERT INTO llm_usage (at, purpose, request_ref, model_requested, model_served, batch,
-            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            web_search_requests, web_fetch_requests, cost_usd)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             at,
@@ -131,6 +144,8 @@ def record_usage(
             usage.output_tokens,
             usage.cache_read_tokens,
             usage.cache_write_tokens,
+            usage.web_search_requests,
+            usage.web_fetch_requests,
             cost,
         ),
     )

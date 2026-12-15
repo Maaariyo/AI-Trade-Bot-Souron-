@@ -21,6 +21,9 @@ class ModelConfig(BaseModel):
     sonnet: str = "claude-sonnet-5-5"
     haiku: str = "claude-haiku-5-5"
 
+    def id(self, tier: str) -> str:
+        return str(getattr(self, tier))
+
 
 class EffortConfig(BaseModel):
     """Starting effort per agent. SPEC section 6; Phase 4 tunes these."""
@@ -61,6 +64,7 @@ class PricingConfig(BaseModel):
 
     batch_discount: float = 0.5
     cache_write_multiplier: float = 1.25
+    web_search_usd: float = 0.01  # per search, not discounted in batches
     models: dict[str, ModelPrice] = {
         "claude-opus-5-5": ModelPrice(input=4.0, output=20.0, cache_read=0.20),
         "claude-sonnet-5-5": ModelPrice(input=2.0, output=10.0, cache_read=0.10),
@@ -73,6 +77,127 @@ class PricingConfig(BaseModel):
             long_output=2.50,
         ),
     }
+
+
+Tier = Literal["opus", "sonnet", "haiku"]
+Setup = Literal["premium", "standard", "lean"]
+COUNCIL_AGENTS = (
+    "risk_on",
+    "capital_preserver",
+    "deep_reasoner",
+    "news_catalyst",
+    "company_peers",
+    "industry_macro",
+    "management_governance",
+    "verifier",
+    "chair",
+)
+
+
+class WebToolVersions(BaseModel):
+    """Server-tool type strings a model accepts (docs/VENDORS.md records the probe)."""
+
+    search: str
+    fetch: str
+
+
+class CouncilConfig(BaseModel):
+    """Council models, search budgets and web rules (SPEC sections 4 and 6)."""
+
+    setup: Setup = "standard"
+    tiers: dict[Setup, dict[str, Tier]] = {
+        "premium": {
+            "deep_reasoner": "opus",
+            "verifier": "haiku",
+            "chair": "sonnet",
+            **{
+                a: "sonnet"
+                for a in (
+                    "risk_on",
+                    "capital_preserver",
+                    "news_catalyst",
+                    "company_peers",
+                    "industry_macro",
+                    "management_governance",
+                )
+            },
+        },
+        "standard": {
+            "deep_reasoner": "sonnet",
+            "verifier": "haiku",
+            "chair": "sonnet",
+            **{
+                a: "haiku"
+                for a in (
+                    "risk_on",
+                    "capital_preserver",
+                    "news_catalyst",
+                    "company_peers",
+                    "industry_macro",
+                    "management_governance",
+                )
+            },
+        },
+        "lean": {a: "haiku" for a in COUNCIL_AGENTS},
+    }
+    # SPEC section 4, "Search budget per agent". Fetches cost only tokens but are capped too.
+    search_max_uses: dict[str, int] = {
+        "news_catalyst": 8,
+        "management_governance": 4,
+        "company_peers": 2,
+        "deep_reasoner": 1,
+    }
+    fetch_max_uses: dict[str, int] = {
+        "news_catalyst": 3,
+        "management_governance": 3,
+        "company_peers": 2,
+        "deep_reasoner": 1,
+    }
+    fetch_max_content_tokens: int = Field(default=6000, gt=0)
+    # SPEC section 4, "Domain allowlist"; the stock's ir_domain is added per run.
+    allowed_domains: list[str] = [
+        "sebi.gov.in",
+        "rbi.org.in",
+        "bseindia.com",
+        "nseindia.com",
+        "mospi.gov.in",
+        "pib.gov.in",
+        "economictimes.indiatimes.com",
+        "livemint.com",
+        "business-standard.com",
+        "thehindubusinessline.com",
+        "moneycontrol.com",
+        "crisil.com",
+        "icra.in",
+        "careratings.com",
+    ]
+    web_tools: dict[str, WebToolVersions] = {
+        "claude-opus-5-5": WebToolVersions(
+            search="web_search_20260209", fetch="web_fetch_20260209"
+        ),
+        "claude-sonnet-5-5": WebToolVersions(
+            search="web_search_20260209", fetch="web_fetch_20260209"
+        ),
+        "claude-haiku-5-5": WebToolVersions(
+            search="web_search_20260209", fetch="web_fetch_20260209"
+        ),
+    }
+    # Fetched pages must come back as readable blocks so the validator can check
+    # numbers against them, so fetch runs without dynamic filtering.
+    fetch_direct: bool = True
+    # Server-side refusal fallback (not on Haiku 5.5, and not on the Batches API).
+    fallback_models: list[str] = ["claude-opus-5-5", "claude-sonnet-5-5"]
+    fallback_beta: str = "server-side-fallback-2026-07-01"
+    max_tokens: int = Field(default=16_000, gt=0)
+    prompt_token_ceiling: dict[str, int] = {"claude-haiku-5-5": 100_000}
+    max_calls_per_agent: int = Field(default=12, gt=0)
+    max_continuations: int = Field(default=5, ge=0)
+    # "auto": one call with tools and structured output; if the API refuses that
+    # combination, research and formatting run as two calls. "split": always two.
+    call_mode: Literal["auto", "split"] = "auto"
+
+    def tier(self, agent_id: str) -> Tier:
+        return self.tiers[self.setup][agent_id]
 
 
 class KiteConfig(BaseModel):
@@ -132,6 +257,7 @@ class Settings(BaseSettings):
     kite: KiteConfig = KiteConfig()
     upstox: UpstoxConfig = UpstoxConfig()
     pricing: PricingConfig = PricingConfig()
+    council: CouncilConfig = CouncilConfig()
     news_feeds: list[str] = []
 
 

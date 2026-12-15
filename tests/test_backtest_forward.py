@@ -23,6 +23,7 @@ from services.backtest.forward import (
     evaluate,
     run_track_record,
     variant_scores,
+    verdicts_for,
 )
 from services.backtest.stats import paired_t, spearman
 from services.config import Settings, TrackRecordConfig
@@ -504,3 +505,16 @@ def test_cli_prints_the_track_record(
     assert "0 observations" in out
     assert "dates counted 0 of 24 (collecting): Too few dates for any reading." in out
     assert "mean IC of C n/a" in out
+
+
+def test_a_verdict_counts_on_one_evaluation_date_only(db: Conn, council_market: list[str]) -> None:
+    """30 Sep is under 31 days before 30 Oct, so without the previous-decision bound the
+    same verdict would count on 1 Oct and again on 2 Nov (found by a full-size timing run)."""
+    once = council_market[0]
+    vid = seed_verdict(
+        db, once, DECISIONS[2], datetime.combine(DECISIONS[2], time(23, 30), tzinfo=IST), 40
+    )
+    assert [r[0] for r in verdicts_for(db, EVALS[3], DECISIONS[3], 31)] == [vid]  # the old rule
+    assert verdicts_for(db, EVALS[3], DECISIONS[3], 31, DECISIONS[2]) == []
+    obs, _, _, _ = evaluate(db, _settings())
+    assert [o.eval_date for o in obs if o.verdict_id == vid] == [EVALS[2]]

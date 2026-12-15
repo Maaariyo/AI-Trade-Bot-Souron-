@@ -205,7 +205,7 @@ Neither calls an LLM. `/track-record` shows both. The Stock Council page's Analo
 - **Costs** per side: `TRACK_RECORD__COSTS__BROKERAGE_PCT` (default 0, Zerodha's delivery rate; set yours), `..._STT_PCT` (0.1) and `..._SLIPPAGE_PCT` (0.2).
 - **Survivorship:** with no licensed delisted price history (D5), every backtest is labelled as carrying survivorship bias.
 - **Status history:** the backtest's gates use `security_status_history`, so keep the weekly security master import and surveillance lists running.
-- **Run time:** the backtest computes one full screen per month. On the real universe, start with `--months 12` and time it before you rely on the Saturday job.
+- **Run time:** the backtest computes one full screen per month, about 10 s each on a full-size synthetic universe. 12 months take about 2 minutes and the default 60 about 10–20. `make bench` times it on your own server in a throwaway schema.
 
 ## Phase 1 done-when: status
 

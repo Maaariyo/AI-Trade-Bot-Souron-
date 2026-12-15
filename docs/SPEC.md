@@ -729,10 +729,10 @@ Read CLAUDE.md and docs/SPEC.md. Implement services/backtest for the factor engi
 - **Entry and exit:** entry is at the evaluation date's open. The 1-month exit is the close of the trading day before the next evaluation date; the 3-month exit is the one before the evaluation date three months on. So 1-month windows never overlap.
 - **Latest valid verdict:**
   - C is not null;
-  - `as_of` is on or before the decision close, and no more than 31 days before it;
+  - `as_of` is after the previous evaluation's decision close and on or before this one (and no more than 31 days old), so each verdict counts on one evaluation date only;
   - it was written before 09:15 IST on the evaluation date.
 
-  If the newest verdict is INSUFFICIENT EVIDENCE, the newest valid one still counts. A verdict counts on at most one evaluation date.
+  If the newest verdict is INSUFFICIENT EVIDENCE, the newest valid one still counts. (Before 15 Dec 2026 a verdict made on a decision day could count again the next month; a full-size timing run caught it.)
 - **S:** the latest stored screen on or before the decision day, at most 7 days old, ranked with `nightly.profile`'s weights (the screen that built the council list). An unranked stock has no S and is left out of the paired IC.
 - **When a date counts:** at least `min_names` (10) names have C, S and a finished 1-month outcome.
 - **Hit:** C, or an analyst's score, has the same sign as the excess return. HOLD and NO CONSENSUS make no directional call, so they have no hit rate and are left out of the Brier score. The Brier score is shown beside a constant forecast at the base rate.
@@ -771,7 +771,14 @@ Read CLAUDE.md and docs/SPEC.md. Implement services/backtest for the factor engi
 - **Not point in time:**
   - industry, sector and bank/NBFC type are today's values;
   - momentum uses price returns, not total returns (the Phase 2 flag).
-- **Runtime is unmeasured on the real universe.** It runs one full screen per month, and 60 screens over about 5,470 stocks could take tens of minutes. `--months` shortens it.
+- **Runtime, measured** with `make bench` on a full-size synthetic universe: 5,470 stocks, 2,600 of them past the price gates, on 4 vCPUs with local Postgres.
+  - one screen: 10 s;
+  - a 12-month backtest: 2 minutes, peaking at 0.75 GB;
+  - the track record with 840 verdicts: 4.5 s;
+  - the verdict card's analog: 0.3 s;
+  - the dashboard queries: under 5 ms.
+
+  The default 60-month backtest should take about 10–20 minutes. Real data with both exchanges and 5 years of month-end closes is heavier, so re-run `make bench` on the server.
 - **History depth:** the backtest can only go as far back as the stored prices and TRI.
 - **Power:** as the Success test says, a realistic incremental IC needs about 33 dates for t = 2. Expect no verdict on the council before 24 dates, and possibly not then.
 

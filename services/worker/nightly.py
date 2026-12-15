@@ -46,6 +46,7 @@ from services.config import Settings, get_settings
 from services.council.batch import BatchGateway, MessagesWithBatches, reconcile_orphans
 from services.council.orchestrator import RunAborted, run_full
 from services.council.transport import StandardTransport, Transport
+from services.dashboard import verdict_alerts
 from services.db import connect
 from services.factors.compute import latest_run, load_run
 from services.factors.definitions import load_definitions, load_presets
@@ -143,6 +144,14 @@ def next_deadline(now: datetime, at: time) -> datetime:
     if candidate <= local:
         candidate += timedelta(days=1)
     return candidate.astimezone(UTC)
+
+
+def _verdict_alerts(conn: Conn, as_of: date) -> None:
+    """Rating flips and NO CONSENSUS for the night's verdicts; never fails the run."""
+    try:
+        verdict_alerts(conn, as_of)
+    except psycopg.Error:
+        log.exception("verdict alerts for %s failed", as_of)
 
 
 def top_of_screen(conn: Conn, settings: Settings, as_of: date) -> list[tuple[str, int]]:
@@ -399,6 +408,7 @@ def run_nightly(
             detail += "; batches not back by 06:00 IST finished on the standard API"
         bad = counts.get("aborted", 0) + counts.get("failed", 0)
         rec.step("council", "ok" if not bad else "failed", f"{detail}; ${cost:.4f}", now())
+        _verdict_alerts(conn, as_of)
         if counts.get("aborted"):
             raise_alert(
                 conn,

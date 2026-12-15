@@ -2,6 +2,7 @@ import { Suspense } from "react";
 
 import { Alerts } from "@/components/alerts";
 import { ApiStatus } from "@/components/api-status";
+import { DashboardPanels } from "@/components/dashboard";
 import { screenFor } from "@/lib/routes";
 
 export default function DashboardPage() {
@@ -18,16 +19,15 @@ export default function DashboardPage() {
           <Alerts />
         </Suspense>
       </div>
+      <Suspense fallback={<p className="text-sm text-muted">Loading markets and verdicts…</p>}>
+        <DashboardPanels />
+      </Suspense>
       <div className="space-y-2">
         <h2 className="text-sm font-medium uppercase tracking-wide text-muted">System</h2>
         <Suspense fallback={<p className="text-sm text-muted">Checking the API…</p>}>
           <ApiStatus />
         </Suspense>
       </div>
-      <p className="rounded-md border border-line px-3 py-2 text-sm text-muted">
-        The Nifty 50 and Nifty 500 panels, the sector heatmap, today&apos;s verdicts by conviction and watchlist
-        changes are not built yet.
-      </p>
     </section>
   );
 }

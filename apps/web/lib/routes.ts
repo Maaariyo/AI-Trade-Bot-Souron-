@@ -11,7 +11,7 @@ export const SCREENS: readonly Screen[] = [
   {
     href: "/",
     label: "Dashboard",
-    phase: "Phase 6 (alerts built; market panels later)",
+    phase: "Phases 6–7 (built)",
     summary:
       "Nifty 50 and Nifty 500, a sector heatmap, today's verdicts by conviction, watchlist changes and alerts.",
   },

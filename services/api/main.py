@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from services.api.audit import router as audit_router
 from services.api.council import router as council_router
+from services.api.dashboard import router as dashboard_router
 from services.api.guidance import router as guidance_router
 from services.api.kite import router as kite_router
 from services.api.runs import router as runs_router
@@ -32,6 +33,7 @@ app.include_router(audit_router)
 app.include_router(settings_router)
 app.include_router(watchlist_router)
 app.include_router(track_record_router)
+app.include_router(dashboard_router)
 
 
 class HealthResponse(BaseModel):

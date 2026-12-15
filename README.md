@@ -25,7 +25,7 @@ This creates `.env` from `.env.example` if it is missing, then starts four servi
 
 | Service | Address | What it is |
 | --- | --- | --- |
-| web | http://localhost:3000 | Next.js UI. The dashboard shows API, database and worker status |
+| web | http://localhost:3000 | Next.js UI. The dashboard shows alerts, Nifty 50 and 500, the sector heatmap, today's verdicts, watchlist changes and system status |
 | api | http://localhost:8000/health | FastAPI |
 | worker | — | APScheduler: heartbeat, prices, the 23:15 IST nightly council, the re-run queue, the 07:30 IST track record, the Saturday backtest |
 | db | localhost:5432 | Postgres 16 |

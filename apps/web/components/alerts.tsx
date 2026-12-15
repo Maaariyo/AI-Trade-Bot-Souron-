@@ -11,6 +11,8 @@ const LABEL: Record<string, string> = {
   cost_cap_hit: "Cost cap hit",
   council_not_configured: "Council not configured",
   kite_not_connected: "Kite not connected",
+  rating_flip: "Rating flips",
+  no_consensus: "NO CONSENSUS",
 };
 
 /** The dashboard's alerts, the Connect Kite banner and last night's run. Render inside

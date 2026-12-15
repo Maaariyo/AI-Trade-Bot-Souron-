@@ -17,6 +17,7 @@ from services.alerts import raise_alert
 from services.config import Settings
 from services.council.batch import MessagesWithBatches
 from services.council.transport import StandardTransport
+from services.dashboard import verdict_alerts
 from services.llm.costs import effective_caps
 from services.money import ist_date
 from services.worker.nightly import COUNCIL_NOT_CONFIGURED, StockResult, run_request
@@ -106,6 +107,11 @@ def run_queue(
                 connect_run, settings, transport, request_id, isin, ist_date(now()), now=now
             )
         )
+    if out:
+        try:
+            verdict_alerts(conn, ist_date(now()))
+        except psycopg.Error:
+            log.exception("verdict alerts after the queue failed")
     return out
 
 

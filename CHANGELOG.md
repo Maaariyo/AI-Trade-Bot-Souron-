@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-15 — Dashboard panels and verdict alerts
+
+The last screen the spec lists that wasn't built (section 8). No LLM calls.
+
+- **Markets:**
+  - Nifty 50 and Nifty 500 tiles, with 1-day, 1-month and 1-year price-index moves.
+  - A sector heatmap of the 12 sector indices' day move, best first. It uses a diverging blue/red pair with a gray midpoint, three steps each way, computed by mixing the reference dark-mode blue and red with the neutral. Lightness rises step by step on each arm, the label ink clears 4.5:1 on every fill, and each tile prints its move and 1-month change.
+- **Today's verdicts:** the latest night's verdicts by conviction (a same-day re-run replaces the earlier one), with K, Q, a watchlist mark and the disclaimer.
+- **Watchlist changes:** each watchlist stock's latest verdict beside its previous one, with the change in C, and flips marked.
+- **Alerts:** `rating_flip` (bullish against bearish) and `no_consensus`, raised after every nightly and on-demand run (`services/dashboard.verdict_alerts`). They close when the latest night has none. A failure here never fails the run.
+- **API:** `GET /dashboard`.
+- **Tests:** 8 pytest and 4 vitest. A browser check against a seeded database showed no console errors and no horizontal scroll at phone width.
+
 ## 2026-12-15 — Phase 7: track record and calibration
 
 Built and tested on the synthetic market with seeded verdicts. Phase 7 makes no LLM call. Until real verdicts exist and finish their first month, `/track-record` will show 0 of 24 dates.

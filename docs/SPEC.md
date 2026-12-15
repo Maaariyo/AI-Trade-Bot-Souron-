@@ -707,7 +707,12 @@ Read CLAUDE.md and docs/SPEC.md. Implement make nightly as APScheduler jobs: tok
 - **Wall-clock time:** one stock's council is about 8 sequential turns (Round 1 tool turns, the verifier, Round 2, Round 3, the Chair), so the night takes about 8 batch turnarounds. Fast batches finish well before 06:00; slow ones push the later rounds onto the standard API at twice the price.
 - **Crashes:** a crash loses the in-flight conversations; only their spend is recovered.
 - **No login on the API:** compose binds it to 127.0.0.1, and it must not be exposed.
-- **Not built yet:** the dashboard's index panels, sector heatmap and today's verdicts.
+- **Dashboard panels** (built after Phase 7, `services/dashboard.py`):
+  - Nifty 50 and Nifty 500 with 1-day, 1-month and 1-year price-index moves.
+  - A sector heatmap of the sector indices' day move: blue up, red down, gray when flat. Three validated steps each way, and every tile prints its move.
+  - The latest night's verdicts by conviction, with the disclaimer.
+  - Watchlist changes: each stock's latest verdict beside the previous one.
+  - Alerts the spec names: **rating flips** (bullish against bearish: BUY or ACCUMULATE to REDUCE or AVOID, or back) and **NO CONSENSUS**. They are raised after every nightly and on-demand run, and close when the latest night has none.
 
 ### Phase 7: Track record and calibration
 

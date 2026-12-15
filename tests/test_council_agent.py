@@ -8,10 +8,11 @@ Haiku-size guards, and that every step lands in the append-only audit tables.
 """
 
 import base64
-import copy
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+import re
+import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -26,6 +27,9 @@ from psycopg.rows import TupleRow
 from services.config import Settings
 from services.council import __main__ as cli
 from services.council.agent import (
+    AGENTS_DIR,
+    COUNCIL,
+    RunContext,
     collect_sources,
     domains_for,
     final_text,
@@ -36,8 +40,33 @@ from services.council.agent import (
     web_tools,
 )
 from services.council.datapack import build_pack
+from services.council.tools import dcf
 from services.council.validator import Sources
 from services.factors.compute import run_screen
+from services.factors.definitions import load_definitions
+from services.llm.costs import BudgetExceeded
+from tests.fake_claude import (
+    HAIKU,
+    PAT,
+    RATES,
+    SCENARIO_RATES,
+    SCORES,
+    SONNET,
+    FakeMessages,
+    Router,
+    Step,
+    data,
+    deep_final,
+    deep_opinion,
+    kp,
+    msg,
+    opinion,
+    plain,
+    round1_scripts,
+    text,
+    tool_results,
+    tool_use,
+)
 from tests.pdfgen import make_pdf
 from tests.synthetic import AS_OF, seed_market
 
@@ -46,60 +75,7 @@ NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
 IR = "ir.synthetic.example.com"
 FETCHED = f"https://{IR}/q2-results"
 FETCHED_TEXT = "Revenue for Q2 rose 14.2% to Rs 3,210 crore on strong volumes."
-HAIKU, SONNET = "claude-haiku-5-5", "claude-sonnet-5-5"
 SAMPLING = ("temperature", "top_p", "top_k", "tool_choice")
-
-Step = dict[str, Any] | Exception | Callable[[dict[str, Any]], dict[str, Any]]
-
-
-class FakeMessages:
-    """Stands in for `anthropic.Anthropic().beta.messages`: replays a script."""
-
-    def __init__(self, script: Sequence[Step]) -> None:
-        self.script = list(script)
-        self.requests: list[dict[str, Any]] = []
-
-    def create(self, **kwargs: Any) -> BetaMessage:
-        request = copy.deepcopy(jsonable(kwargs))
-        self.requests.append(request)
-        if not self.script:
-            raise AssertionError("the runner made more calls than the script has")
-        step = self.script.pop(0)
-        if isinstance(step, Exception):
-            raise step
-        if callable(step):
-            step = step(request)
-        return BetaMessage.model_validate(step)
-
-
-def msg(
-    content: list[dict[str, Any]],
-    stop: str = "end_turn",
-    *,
-    model: str = HAIKU,
-    searches: int = 0,
-    fetches: int = 0,
-) -> dict[str, Any]:
-    return {
-        "id": "msg_test",
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "stop_reason": stop,
-        "stop_sequence": None,
-        "content": content,
-        "usage": {
-            "input_tokens": 9000,
-            "output_tokens": 700,
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 8000,
-            "server_tool_use": {"web_search_requests": searches, "web_fetch_requests": fetches},
-        },
-    }
-
-
-def text(t: str) -> dict[str, Any]:
-    return {"type": "text", "text": t}
 
 
 def calc_use(expression: str, tid: str = "toolu_1") -> dict[str, Any]:
@@ -148,39 +124,6 @@ def search_blocks() -> list[dict[str, Any]]:
             ],
         },
     ]
-
-
-def opinion(
-    key_points: list[dict[str, Any]],
-    *,
-    score: int = 10,
-    stance: str = "HOLD",
-    thesis: str = "Delivery on guidance can't be judged yet; no governance red flags.",
-) -> str:
-    return json.dumps(
-        {
-            "score": score,
-            "stance": stance,
-            "confidence": 0.6,
-            "horizon_months": 12,
-            "thesis": thesis,
-            "key_points": key_points,
-            "risks": ["Auditor concerns resurface"],
-            "would_change_my_mind": ["Two quarters of meeting stated margin guidance"],
-            "data_gaps": ["Fewer than 3 evaluated guidance targets"],
-            "scenarios": None,
-            "rebuttals": None,
-            "score_change_reason": None,
-        }
-    )
-
-
-def kp(claim: str, *evidence: dict[str, str], direction: str = "0") -> dict[str, Any]:
-    return {"claim": claim, "direction": direction, "evidence": list(evidence)}
-
-
-def data(path: str) -> dict[str, str]:
-    return {"type": "data", "field": path}
 
 
 PLAIN_VALID = opinion(
@@ -551,6 +494,281 @@ def test_premium_uses_sonnet_with_fallback_and_logs_the_served_model(
     assert r.models_served == ["claude-opus-5-5"]
     row = db.execute("SELECT model_requested, model_served FROM llm_usage").fetchone()
     assert row == (SONNET, "claude-opus-5-5")
+
+
+# --- Round 1: all seven agents, in parallel and blind ---------------------------------------
+
+
+def run_round1(
+    db: Conn, isin: str, scripts: dict[str, list[Step]], s: Settings | None = None
+) -> tuple[Any, Router]:
+    api = Router(scripts)
+    council = run_council(db, api, s or settings(), isin, AS_OF, list(COUNCIL), now=lambda: NOW)
+    return council, api
+
+
+@pytest.mark.integration
+def test_round1_runs_all_seven_agents_at_once(db: Conn, market: list[str]) -> None:
+    barrier = threading.Barrier(len(COUNCIL), timeout=10)
+
+    def together(step: Step) -> Step:
+        def wait(request: dict[str, Any]) -> dict[str, Any]:
+            barrier.wait()  # breaks (and fails the run) unless all seven calls are in flight
+            assert isinstance(step, dict)
+            return step
+
+        return wait
+
+    council, api = run_round1(db, market[1], round1_scripts(together))
+    assert [r.agent_id for r in council.results] == list(COUNCIL)  # the order asked for
+    assert {r.agent_id: r.status for r in council.results} == dict.fromkeys(COUNCIL, "VALID"), [
+        (r.agent_id, r.errors) for r in council.results
+    ]
+    assert sorted(api.order[: len(COUNCIL)]) == sorted(COUNCIL)
+    assert {r.agent_id: r.opinion.score for r in council.results if r.opinion} == SCORES
+
+    # Blind: every first request holds only the pack and the task, nothing from a peer.
+    for agent, fake in api.fakes.items():
+        first = fake.requests[0]
+        assert len(first["messages"]) == 1, agent
+        assert (
+            "you have not seen the other agents' views"
+            in first["messages"][0]["content"][1]["text"]
+        )
+        assert first["output_config"]["effort"] == getattr(settings().effort, agent)
+        assert not set(SAMPLING) & set(first)
+    tools = {a: {t["name"] for t in f.requests[0]["tools"]} for a, f in api.fakes.items()}
+    assert tools["industry_macro"] == tools["risk_on"] == tools["capital_preserver"] == {"calc"}
+    assert tools["news_catalyst"] == {"web_search", "web_fetch", "calc"}
+    assert tools["deep_reasoner"] == {"web_search", "web_fetch", "calc", *dcf.TOOL_NAMES}
+
+    # Thinking tokens, latency and elapsed time reach the result and the audit.
+    by_agent = {r.agent_id: r for r in council.results}
+    assert by_agent["deep_reasoner"].usage.thinking_tokens == 14_000
+    assert by_agent["risk_on"].usage.thinking_tokens == 400
+    assert all(r.elapsed_s >= 0 for r in council.results)
+    rows = db.execute(
+        "SELECT agent_id, sum(thinking_tokens), count(*), bool_and(latency_ms >= 0) "
+        "FROM council_calls GROUP BY agent_id"
+    ).fetchall()
+    assert {r[0]: (r[1], r[2], r[3]) for r in rows} == {
+        a: ((14_000, 2, True) if a == "deep_reasoner" else (400, 1, True)) for a in COUNCIL
+    }
+    elapsed = db.execute(
+        "SELECT count(*) FROM agent_outputs WHERE elapsed_ms IS NOT NULL AND status = 'VALID'"
+    ).fetchone()
+    assert elapsed == (len(COUNCIL),)
+    assert db.execute("SELECT agents FROM council_runs").fetchone() == (list(COUNCIL),)
+
+
+@pytest.mark.integration
+def test_deep_reasoner_values_the_stock_with_the_dcf_tools(db: Conn, market: list[str]) -> None:
+    council, api = run_round1(db, market[1], round1_scripts())
+    deep = next(r for r in council.results if r.agent_id == "deep_reasoner")
+    assert (deep.status, deep.calls, deep.models_served) == ("VALID", 2, [SONNET]), deep.errors
+    assert deep.opinion is not None and deep.opinion.scenarios is not None
+    assert sum(sc.probability for sc in deep.opinion.scenarios) == pytest.approx(1)
+
+    first, second = api.fakes["deep_reasoner"].requests
+    assert first["model"] == SONNET and first["max_tokens"] == 32_000
+    assert first["output_config"]["effort"] == "high"
+    assert first["output_config"]["format"]["schema"]["properties"]["scenarios"]
+    assert first["fallbacks"] == "default"
+    defs = {t["name"]: t for t in first["tools"] if t["name"] in dcf.TOOL_NAMES}
+    assert all(d["strict"] for d in defs.values())
+    results = tool_results(second)
+    assert results["toolu_r"]["id"] == "dcf_1" and results["toolu_s"]["id"] == "dcf_2"
+    assert results["toolu_r"]["facts"] == {
+        PAT: council.pack.index().numbers[PAT],
+        "price.mcap_cr": council.pack.index().numbers["price.mcap_cr"],
+    }
+    assert results["toolu_r"]["assumptions"]["cost_of_equity_pct"] == 13
+    # Every other agent keeps the standard output cap.
+    assert {f.requests[0]["max_tokens"] for a, f in api.fakes.items() if a != "deep_reasoner"} == {
+        16_000
+    }
+
+    rows = db.execute(
+        "SELECT tool, calc_id, value, outputs, inputs, error FROM council_calc_calls "
+        "WHERE agent_id = 'deep_reasoner' ORDER BY id"
+    ).fetchall()
+    assert [(r[0], r[1], r[5]) for r in rows] == [
+        (dcf.REVERSE_DCF, "dcf_1", None),
+        (dcf.SCENARIOS, "dcf_2", None),
+    ]
+    assert rows[0][2] == pytest.approx(results["toolu_r"]["outputs"]["implied_growth_pct"])
+    assert set(rows[1][3]) >= {"expected_upside_pct", "bull_value_cr", "bear_upside_pct"}
+    assert rows[1][4]["base_probability"] == 0.5 and PAT in rows[1][4]
+
+
+@pytest.mark.integration
+def test_deep_reasoner_without_a_dcf_citation_is_invalid(db: Conn, market: list[str]) -> None:
+    no_dcf = json.loads(plain(-30))
+    no_dcf["scenarios"] = json.loads(deep_opinion(40, -50))["scenarios"]
+    scripts = round1_scripts()
+    scripts["deep_reasoner"] = [msg([text(json.dumps(no_dcf))], model=SONNET)] * 2
+    council, _ = run_round1(db, market[1], scripts)
+    deep = next(r for r in council.results if r.agent_id == "deep_reasoner")
+    assert deep.status == "INVALID"
+    assert any("dcf_N" in e for e in deep.errors)
+
+
+@pytest.mark.integration
+def test_bad_valuation_request_returns_an_error_to_the_model(db: Conn, market: list[str]) -> None:
+    bad = SCENARIO_RATES | {
+        "scenarios": [{**s, "probability": 0.5} for s in SCENARIO_RATES["scenarios"]]
+    }
+    scripts = round1_scripts()
+    scripts["deep_reasoner"] = [
+        msg([tool_use(dcf.SCENARIOS, bad, "toolu_x")], "tool_use", model=SONNET),
+        msg(
+            [
+                tool_use(dcf.REVERSE_DCF, RATES, "toolu_r"),
+                tool_use(dcf.SCENARIOS, SCENARIO_RATES, "toolu_s"),
+            ],
+            "tool_use",
+            model=SONNET,
+        ),
+        deep_final,
+    ]
+    council, api = run_round1(db, market[1], scripts)
+    deep = next(r for r in council.results if r.agent_id == "deep_reasoner")
+    assert deep.status == "VALID", deep.errors
+    refused = api.fakes["deep_reasoner"].requests[1]["messages"][-1]["content"][0]
+    assert refused["is_error"] is True and "sum to 1.5000" in refused["content"]
+    rows = db.execute(
+        "SELECT tool, calc_id, error IS NOT NULL FROM council_calc_calls "
+        "WHERE agent_id = 'deep_reasoner' ORDER BY id"
+    ).fetchall()
+    # The failed call gets no id, so the next successful one is still dcf_1.
+    assert rows == [
+        (dcf.SCENARIOS, None, True),
+        (dcf.REVERSE_DCF, "dcf_1", False),
+        (dcf.SCENARIOS, "dcf_2", False),
+    ]
+
+
+@pytest.mark.integration
+def test_only_the_deep_reasoner_gets_valuation_tools(db: Conn, market: list[str]) -> None:
+    scripts = round1_scripts()
+    scripts["risk_on"] = [
+        msg([tool_use(dcf.REVERSE_DCF, RATES, "toolu_r")], "tool_use"),
+        msg([text(plain(SCORES["risk_on"]))]),
+    ]
+    council, api = run_round1(db, market[1], scripts)
+    assert all(r.status == "VALID" for r in council.results)
+    result = api.fakes["risk_on"].requests[1]["messages"][-1]["content"][0]
+    assert result["is_error"] is True and result["content"] == "unknown tool or bad input"
+    assert db.execute(
+        "SELECT count(*) FROM council_calc_calls WHERE agent_id = 'risk_on'"
+    ).fetchone() == (0,)
+
+
+@pytest.mark.integration
+def test_one_worker_runs_the_agents_in_turn(db: Conn, market: list[str]) -> None:
+    s = settings(council={"parallel_agents": 1})
+    council, api = run_round1(db, market[1], round1_scripts(), s)
+    assert [r.status for r in council.results] == ["VALID"] * len(COUNCIL)
+    expected = [a for a in COUNCIL for _ in range(2 if a == "deep_reasoner" else 1)]
+    assert api.order == expected
+
+
+@pytest.mark.integration
+def test_reservations_keep_concurrent_calls_inside_the_run_cap(db: Conn, market: list[str]) -> None:
+    s = settings(budget={"per_run_usd": 1.0})
+    pack = build_pack(db, market[1], AS_OF)
+    ctx = RunContext(db, s, Router({}), 0, pack, pack.index(), [], [], lambda: NOW)
+    ctx.reserve(Decimal("0.6"))  # call A in flight
+    with pytest.raises(BudgetExceeded, match="per-run cap"):
+        ctx.reserve(Decimal("0.6"))  # B would fit alone, but not next to A
+    ctx.reserve(Decimal("0.4"))
+    assert ctx.reserved_usd == Decimal("1.0")
+    ctx.settle(Decimal("0.6"), Decimal("0.05"))  # A came back far cheaper than its estimate
+    assert (ctx.reserved_usd, ctx.spent_usd) == (Decimal("0.4"), Decimal("0.05"))
+    ctx.reserve(Decimal("0.5"))
+    with pytest.raises(BudgetExceeded):
+        ctx.reserve(Decimal("0.1"))  # 0.05 spent + 0.9 reserved + 0.1 > 1.0
+
+
+@pytest.mark.integration
+def test_parallel_round_stops_agents_the_cap_cannot_cover(db: Conn, market: list[str]) -> None:
+    """$0.50 covers any one worst-case call (the Deep Reasoner's is about $0.36), so the
+    agents fit one after another; it does not cover seven at once. With every first call
+    held in flight, the reservations push some agents to BUDGET, and the run never
+    spends past the cap whatever the thread order."""
+    s = settings(budget={"per_run_usd": 0.5}, council={"parallel_agents": 1})
+    council, _ = run_round1(db, market[1], round1_scripts(), s)
+    assert [r.status for r in council.results] == ["VALID"] * len(COUNCIL)
+
+    go = threading.Event()
+    threading.Timer(0.5, go.set).start()
+
+    def held(step: Step) -> Step:
+        def wait(request: dict[str, Any]) -> dict[str, Any]:
+            assert go.wait(10) and isinstance(step, dict)
+            return step
+
+        return wait
+
+    s = settings(budget={"per_run_usd": 0.5})
+    council, _ = run_round1(db, market[1], round1_scripts(held), s)
+    statuses = [r.status for r in council.results]
+    assert "BUDGET" in statuses and "VALID" in statuses, statuses
+    assert set(statuses) <= {"VALID", "BUDGET"}
+    budget = [r for r in council.results if r.status == "BUDGET"]
+    assert all(r.cost_usd == 0 and "per-run cap" in r.errors[0] for r in budget)
+    spent = db.execute(
+        "SELECT coalesce(sum(cost_usd), 0) FROM llm_usage WHERE request_ref LIKE %s",
+        (f"run{council.run_id}-%",),
+    ).fetchone()
+    assert spent is not None and Decimal(0) < spent[0] <= Decimal("0.5")
+
+
+# --- Prompts ----------------------------------------------------------------------------------
+
+
+def test_council_prompts_share_the_rules_and_the_others_do_not() -> None:
+    rules = (AGENTS_DIR / "_rules.md").read_text(encoding="utf-8").strip()
+    for agent in COUNCIL:
+        p = prompt_text(agent)
+        assert p.endswith(rules + "\n"), agent
+        assert p.count("## Evidence rules") == 1
+    for other in ("verifier", "chair"):
+        assert rules not in prompt_text(other)
+    assert len({prompt_text(a).splitlines()[0] for a in COUNCIL}) == len(COUNCIL)
+    assert cli.DISCLAIMER in prompt_text("chair")
+
+
+@pytest.mark.integration
+def test_pack_paths_named_in_prompts_exist(db: Conn) -> None:
+    """Every dotted pack path a prompt names in backticks resolves in a built pack (peer
+    fields resolve inside a peers row; factor values against definitions.yaml). The market
+    is wide enough (20+ companies) for the base-rate section."""
+    isins = seed_market(db, per_industry=6)
+    run_screen(db, AS_OF)
+    pack = build_pack(db, isins[1], AS_OF).data
+    factor_keys = {f.key for f in load_definitions().factors}
+    peer_row = next(iter(pack["peers"]["companies"].values()))
+
+    def resolves(root: Any, parts: list[str]) -> bool:
+        for part in parts:
+            if not isinstance(root, dict) or part not in root:
+                return False
+            root = root[part]
+        return True
+
+    checked = 0
+    for path in sorted(AGENTS_DIR.glob("*.md")):
+        for name in re.findall(r"`([a-z_]+(?:\.[A-Za-z0-9_]+)+)`", path.read_text("utf-8")):
+            parts = name.split(".")
+            if parts[0] not in pack and parts[0] not in peer_row:
+                continue
+            checked += 1
+            if parts[:2] == ["factors", "values"]:
+                assert parts[2] in factor_keys, f"{path.name}: {name}"
+            else:
+                assert resolves(pack, parts) or resolves(peer_row, parts), f"{path.name}: {name}"
+    assert checked >= 30
 
 
 # --- Pure helpers ----------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 """Data pack (SPEC section 7 step 1): point in time, scorecard computed by code, hashed,
 stored append-only, under the token cap."""
 
+import math
 from datetime import UTC, date, datetime, time, timedelta
 
 import psycopg
@@ -8,14 +9,8 @@ import pytest
 from psycopg.rows import TupleRow
 
 from services.council import datapack
-from services.council.datapack import (
-    PackTooLarge,
-    build_pack,
-    fy_label,
-    parse_period,
-    quarter_label,
-    store_pack,
-)
+from services.council.datapack import PackTooLarge, build_pack, store_pack
+from services.council.periods import fy_label, next_quarter_end, parse_period, quarter_label
 from services.factors.compute import run_screen
 from tests.synthetic import AS_OF, CRORE, seed_market
 
@@ -28,6 +23,19 @@ def test_fiscal_labels() -> None:
     assert quarter_label(date(2025, 12, 31)) == "Q3FY26"
     assert quarter_label(date(2026, 3, 31)) == "Q4FY26"
     assert quarter_label(date(2025, 6, 30)) == "Q1FY26"
+
+
+@pytest.mark.parametrize(
+    ("end", "following"),
+    [
+        (date(2026, 9, 30), date(2026, 12, 31)),
+        (date(2026, 12, 31), date(2027, 3, 31)),
+        (date(2027, 3, 31), date(2027, 6, 30)),
+        (date(2026, 6, 30), date(2026, 9, 30)),
+    ],
+)
+def test_next_quarter_end(end: date, following: date) -> None:
+    assert next_quarter_end(end) == following
 
 
 @pytest.mark.parametrize(
@@ -321,3 +329,143 @@ def test_pack_trims_lists_then_refuses(
 def test_unknown_isin(db: Conn) -> None:
     with pytest.raises(ValueError, match="unknown ISIN"):
         build_pack(db, "INE999Z01019", AS_OF)
+
+
+# --- Pack v2 (Phase 4): peers, industry, base rates, indices, calendar ---------------------
+
+
+@pytest.fixture
+def wide(db: Conn) -> list[str]:
+    """Six companies per industry: enough for peers and 20+ for the base rates."""
+    isins = seed_market(db, per_industry=6)
+    run_screen(db, AS_OF)
+    return isins
+
+
+@pytest.mark.integration
+def test_pack_peers_are_the_nearest_in_market_cap(db: Conn, wide: list[str]) -> None:
+    isin = wide[1]  # cement
+    pack = build_pack(db, isin, AS_OF)
+    assert pack.data["meta"]["pack_version"] == 2
+    peers = pack.data["peers"]
+    assert (peers["basis"], peers["group"]) == ("industry", "Cement")
+    assert len(peers["companies"]) == 5 and isin not in peers["companies"]
+    mcaps: dict[str, int] = dict(
+        db.execute(
+            "SELECT isin, mcap_paise FROM screen_inputs WHERE industry = 'Cement' "
+            "AND mcap_paise IS NOT NULL"
+        ).fetchall()
+    )
+    mine = mcaps.pop(isin)
+    nearest = sorted(mcaps, key=lambda i: (abs(math.log(mcaps[i] / mine)), i))[:5]
+    assert list(peers["companies"]) == nearest
+    first = peers["companies"][nearest[0]]
+    assert first["latest_fy"] == "FY26" and "ttm_ebitda_margin_pct" in first
+    assert first["mcap_cr"] == round(mcaps[nearest[0]] / 1e9, 2)
+    assert first["pe_ttm"] == round(first["mcap_cr"] / first["ttm_pat_cr"], 2)
+    assert set(first["factors"]) <= {
+        "revenue_cagr_3y",
+        "revenue_yoy_ttm",
+        "eps_cagr_3y",
+        "roce",
+        "roe",
+        "ev_ebitda",
+        "pb",
+        "debt_equity",
+        "mom_12_1",
+    }
+    # Every peer number is citable by its dotted path.
+    idx = pack.index()
+    assert idx.numbers[f"peers.companies.{nearest[0]}.mcap_cr"] == first["mcap_cr"]
+
+
+@pytest.mark.integration
+def test_pack_industry_aggregates_are_computed_from_raw_rows(db: Conn, wide: list[str]) -> None:
+    isin = wide[1]
+    ind = build_pack(db, isin, AS_OF).data["industry"]
+    # Six cement companies is below the 10-company group size: the sector is used.
+    assert (ind["basis"], ind["group"], ind["companies"]) == ("sector", "Materials", 6)
+    assert {"roce", "revenue_cagr_3y", "mom_12_1"} <= set(ind["median"])
+    assert 0 <= ind["share_above_200dma_pct"] <= 100
+    quarters = ind["quarterly"]
+    assert len(quarters) == 8 and list(quarters)[-1] == "Q2FY27"
+    rows = db.execute(
+        "SELECT f.field, sum(f.value) FROM fundamentals f JOIN securities s USING (isin) "
+        "WHERE s.sector = 'Materials' AND f.period_type = 'Q' AND f.period_end = '2026-09-30' "
+        "AND f.field IN ('revenue', 'ebitda') GROUP BY f.field"
+    ).fetchall()
+    totals = {f: float(v) for f, v in rows}
+    assert quarters["Q2FY27"]["ebitda_margin_pct"] == round(
+        totals["ebitda"] / totals["revenue"] * 100, 2
+    )
+    prior = db.execute(
+        "SELECT sum(f.value) FROM fundamentals f JOIN securities s USING (isin) "
+        "WHERE s.sector = 'Materials' AND f.period_type = 'Q' AND f.period_end = '2025-09-30' "
+        "AND f.field = 'revenue'"
+    ).fetchone()
+    assert prior is not None
+    assert quarters["Q2FY27"]["same_company_revenue_yoy_pct"] == round(
+        (totals["revenue"] / float(prior[0]) - 1) * 100, 2
+    )
+
+
+@pytest.mark.integration
+def test_pack_base_rates_and_indices(db: Conn, wide: list[str]) -> None:
+    data = build_pack(db, wide[1], AS_OF).data
+    br = data["base_rates"]["revenue_cagr_3y"]
+    values = [
+        float(v)
+        for (v,) in db.execute(
+            "SELECT value FROM factor_values WHERE factor = 'revenue_cagr_3y'"
+        ).fetchall()
+    ]
+    assert br["companies"] == len(values) >= 20
+    shares = [br[f"share_at_least_{t}_pct"] for t in (0, 5, 10, 15, 20, 25, 30, 40)]
+    assert shares == sorted(shares, reverse=True)
+    assert br["share_at_least_10_pct"] == round(sum(v >= 10 for v in values) / len(values) * 100, 1)
+    nifty = data["indices"]["NIFTY_500"]
+    closes = [
+        float(c)
+        for (c,) in db.execute(
+            "SELECT close FROM index_prices WHERE index_code = 'NIFTY 500' AND trade_date <= %s "
+            "ORDER BY trade_date",
+            (AS_OF,),
+        ).fetchall()
+    ]
+    assert nifty["return_12m_pct"] == round((closes[-1] / closes[-253] - 1) * 100, 2)
+    assert data["price"]["pe_latest_fy"] > 0
+    assert "fcf_cr" in data["financials"]["annual"]["FY26"]
+
+
+@pytest.mark.integration
+def test_pack_calendar_is_point_in_time(db: Conn, wide: list[str]) -> None:
+    isin = wide[1]
+    known = datetime.combine(AS_OF - timedelta(days=5), time(10), tzinfo=UTC)
+    later = datetime.combine(AS_OF + timedelta(days=1), time(10), tzinfo=UTC)
+    for ex, avail, cash in (
+        (AS_OF + timedelta(days=10), known, 850),
+        (AS_OF + timedelta(days=20), later, 900),
+        (AS_OF - timedelta(days=3), known, 700),
+    ):
+        db.execute(
+            "INSERT INTO corporate_actions (isin, action_type, ex_date, cash_paise_per_share, "
+            "source, available_from) VALUES (%s, 'DIVIDEND', %s, %s, 'test', %s)",
+            (isin, ex, cash, avail),
+        )
+    cal = build_pack(db, isin, AS_OF).data["calendar"]
+    [action] = cal["corporate_actions"].values()  # past ex-dates and later news excluded
+    assert action == {
+        "type": "DIVIDEND",
+        "ex_date": (AS_OF + timedelta(days=10)).isoformat(),
+        "dividend_rs_per_share": 8.5,
+    }
+    res = cal["results"]
+    assert (res["last_quarter"], res["next_quarter"], res["next_due_by"]) == (
+        "Q2FY27",
+        "Q3FY27",
+        "2027-02-14",
+    )
+    assert "overdue" not in res
+    # On 5 Nov the September quarter isn't out yet, and its 14 Nov deadline is still ahead.
+    early = build_pack(db, isin, date(2026, 11, 5)).data["calendar"]["results"]
+    assert (early["last_quarter"], early["next_due_by"]) == ("Q1FY27", "2026-11-14")

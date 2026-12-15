@@ -1,0 +1,27 @@
+# Round 1 eval set (SPEC Phase 4): 10 fixed stocks, resolved by NSE symbol through the
+# security master, so a symbol that changes shows up as unresolved in the report.
+# Chosen to cover a bank and an NBFC (reverse P/B), a cash-rich exporter, a consumer
+# staple, a regulated pharma, a cyclical, an engineering order book, a commodity, a
+# PSU utility and a high-multiple mid cap. Keep the list fixed between eval runs so
+# numbers stay comparable; change it only on purpose and say so in the report.
+stocks:
+  - symbol: HDFCBANK
+    why: private bank; P/B valuation, deposit growth
+  - symbol: BAJFINANCE
+    why: NBFC; credit cost and growth priced in
+  - symbol: INFY
+    why: IT services exporter; cash rich, guidance-driven
+  - symbol: HINDUNILVR
+    why: consumer staple; high multiple, slow growth
+  - symbol: SUNPHARMA
+    why: pharma; regulatory events, specialty pipeline
+  - symbol: MARUTI
+    why: autos; cyclical demand, input costs
+  - symbol: LT
+    why: engineering and construction; order book, working capital
+  - symbol: TATASTEEL
+    why: metals; commodity cycle, leverage
+  - symbol: NTPC
+    why: PSU utility; regulated returns, capex
+  - symbol: DIXON
+    why: electronics manufacturing mid cap; very high multiple

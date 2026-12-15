@@ -1,6 +1,7 @@
 """`make council ISIN=...` and `make council ARGS="<command> ..."`.
 
-run          one council run (Phase 3: the Management & Governance agent) on the standard API
+run          one Round 1 council run (all seven agents, in parallel) on the standard API
+eval         Round 1 on the 10 fixed eval stocks; writes a per-agent report (costs money)
 pack         build and print a stock's data pack, its hash and size; free, no API call
 ir-domain    set a stock's investor-relations domain (added to the search allowlist)
 probe-tools  check which web search and web fetch versions each configured model accepts
@@ -11,6 +12,7 @@ import json
 import sys
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any, cast
 
 import anthropic
@@ -18,7 +20,8 @@ import psycopg
 from psycopg.rows import TupleRow
 
 from services.config import Settings, get_settings
-from services.council.agent import MessagesAPI, run_council
+from services.council import eval as evaluation
+from services.council.agent import COUNCIL, MessagesAPI, run_council
 from services.council.datapack import build_pack
 from services.council.schemas import AgentId
 from services.db import connect
@@ -69,13 +72,18 @@ def cmd_pack(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
 def cmd_run(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
     settings = get_settings()
     api = cast(MessagesAPI, client(settings).beta.messages)
-    agents = cast(list[AgentId], a.agent or ["management_governance"])
+    agents = cast(list[AgentId], a.agent or list(COUNCIL))
     run = run_council(conn, api, settings, a.isin.upper(), _as_of(a), agents, now=_now)
     print(f"run {run.run_id}  pack {run.pack.sha256[:16]}")
     for r in run.results:
+        u = r.usage
         print(
             f"\n{r.agent_id}: {r.status}  attempts {r.attempts}  calls {r.calls}  "
-            f"${r.cost_usd:.4f}  served by {', '.join(r.models_served) or '-'}  mode {r.mode}"
+            f"${r.cost_usd:.4f}  {r.elapsed_s:.0f} s  served by "
+            f"{', '.join(r.models_served) or '-'}  mode {r.mode}\n"
+            f"  tokens: {u.input_tokens:,} in, {u.cache_read_tokens:,} cache read, "
+            f"{u.output_tokens:,} out ({u.thinking_tokens:,} thinking); "
+            f"{u.web_search_requests} searches, {u.web_fetch_requests} fetches"
         )
         if r.opinion is not None:
             o = r.opinion
@@ -88,6 +96,39 @@ def cmd_run(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
         for e in r.errors:
             print(f"  ! {e}")
     print(f"\n{DISCLAIMER}")
+
+
+def cmd_eval(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    symbols = evaluation.load_symbols(Path(a.stocks))
+    as_of = _as_of(a)
+    if not a.yes:
+        sys.exit(
+            f"The eval runs {len(symbols)} stocks x {len(COUNCIL)} agents on the standard API "
+            "and costs real money (the budget caps still apply to every call). "
+            "Add --yes to run it."
+        )
+    settings = get_settings()
+    api = cast(MessagesAPI, client(settings).beta.messages)
+
+    def progress(run: evaluation.StockRun) -> None:
+        statuses = ", ".join(f"{r.agent_id} {r.status}" for r in run.results)
+        print(
+            f"{run.symbol:12} {run.wall_s:5.0f} s  ${run.cost_usd:.4f}  {run.error or statuses}",
+            flush=True,
+        )
+
+    runs = evaluation.run_eval(conn, api, settings, symbols, as_of, now=_now, progress=progress)
+    stats = evaluation.summarise(runs)
+    sample = evaluation.lens_sample(runs, a.sample, a.seed)
+    report = evaluation.render(
+        runs, stats, sample, as_of=as_of, settings=settings, generated_at=_now()
+    )
+    out = Path(a.out or f"docs/eval/round1-{as_of.isoformat()}.md")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(report, encoding="utf-8")
+    if len(runs) < len(symbols):
+        print("stopped early: an agent hit a budget cap")
+    print(f"report: {out}\n\n{DISCLAIMER}")
 
 
 def cmd_ir_domain(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
@@ -175,8 +216,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     s = sub.add_parser("run", help="one council run")
     s.add_argument("--isin", required=True)
     s.add_argument("--as-of")
-    s.add_argument("--agent", action="append", choices=["management_governance"])
+    s.add_argument(
+        "--agent", action="append", choices=list(COUNCIL), help="repeat to pick; default all"
+    )
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("eval", help="Round 1 on the fixed eval stocks (costs money)")
+    s.add_argument("--as-of")
+    s.add_argument("--stocks", default=str(evaluation.EVAL_STOCKS_PATH))
+    s.add_argument("--out", help="report path (default docs/eval/round1-<as_of>.md)")
+    s.add_argument("--sample", type=int, default=20, help="outputs for the lens spot-check")
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--yes", action="store_true", help="confirm the spend")
+    s.set_defaults(fn=cmd_eval)
     s = sub.add_parser("pack", help="build a data pack (free)")
     s.add_argument("--isin", required=True)
     s.add_argument("--as-of")

@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-08 — Phase 4: all seven agents, Round 1 in parallel, valuation tools, eval
+
+Built and tested against a fake Claude API. No live call has been made, because no API key is set here; the measured numbers for SPEC section 12 come from the owner's first `eval` run.
+
+- **Prompts** (`services/council/agents/`): Risk-On Advocate, Capital Preserver, Deep Reasoner, News & Catalyst, Company & Peers, Industry & Macro, plus `verifier.md` and `chair.md` for Phase 5. Management & Governance is rewritten to its lens only. The evidence, units and output rules all seven share now live once in `_rules.md`, appended to each council prompt; the logged prompt hash covers the composed text.
+- **Data pack v2** (`context.py`, `periods.py`, `datapack.py`):
+  - peers: up to 5 from the same industry (the sector when the industry has fewer than 3), nearest in market cap, with growth, margins, returns and valuation;
+  - industry aggregates: medians, breadth, and 8 quarters of aggregate EBITDA margin and same-company revenue growth;
+  - base rates: how many screened companies reached each 3-year growth level;
+  - index returns, and a calendar of corporate actions and the next results due date (SEBI LODR: 45 days, 60 for the year-end quarter);
+  - free cash flow per year, and P/E on TTM and the latest fiscal year.
+  All of it is point in time and checked in tests against independent SQL.
+- **Valuation tools** (`tools/dcf.py`): reverse DCF, bull/base/bear scenarios and reverse P/B, exposed with calc to the Deep Reasoner only. Facts come only from pack fields; assumptions are bounded and recorded as assumptions. Scenario probabilities must sum to 1. Results get `dcf_N` ids.
+- **Validator:** the Deep Reasoner must cite a `dcf_N` result whenever the pack allows a DCF. Scenario theses are number-checked.
+- **Runner** (`agent.py`): Round 1 runs all seven agents at once (`COUNCIL__PARALLEL_AGENTS`, default 7), blind, with results in the order asked for. Each call reserves its worst-case cost under a lock, so concurrent calls can't jointly pass a budget cap. The Deep Reasoner gets 32K `max_tokens` (thinking included); the rest keep 16K. Thinking tokens, call latency and agent time are recorded.
+- **Audit** (migration 0013): `thinking_tokens` and `latency_ms` on `council_calls`; `tool` and `outputs` on `council_calc_calls`; `elapsed_ms` on `agent_outputs`. The append-only triggers still apply.
+- **Eval** (`eval.py`, `eval_stocks.yaml`): `make council ARGS="eval --yes"` runs 10 fixed NSE symbols through Round 1. It writes a report with per-agent scores, invalid rate, input, cache-read, output and thinking tokens, searches, fetches, cost, time and served model, plus a seeded, agent-balanced sample of 20 outputs for the lens check. Without `--yes` it stops before spending. It stops early if an agent hits a budget cap.
+- **CLI:** `run` now defaults to all seven agents (`--agent` picks), and prints tokens, thinking, searches and time per agent.
+- **Tests:** 325 pytest (53 new: 28 valuation and rule 5, 8 data pack, 10 runner, 7 eval) and 10 vitest pass. The new runner tests prove all seven calls are in flight at once (a 7-party barrier), and that a cap covering any one call but not seven at once stops some agents. A test also checks that every pack path the prompts name exists in a built pack. Ruff, mypy strict, eslint and tsc are clean. The shared fake Claude API moved to `tests/fake_claude.py`.
+
 ## 2026-12-04 — Phase 3: one council agent end to end; Phase 5 verdict maths
 
 **Council, Phase 3** (`services/council/`). Built and tested against a fake Claude API. No live call has been made, because no API key is set here.

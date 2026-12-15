@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-12-04 — Upstox connector, review fixes, hardening
+
+**Upstox connector (decision D1, free).** Verified against Upstox's docs and the live instrument files.
+- **Security master** from the public instrument files: 5,545 active equities, live check on 4 Dec 2026, no manual downloads.
+- **Daily and index candles** with the Analytics Token (no daily login).
+- **Fundamentals:** income statement, balance sheet, cash flow and shareholding. Values are in ₹ crore and converted to paise; `available_from` is estimated and flagged (migration 0010).
+- **Dividends and bonuses**, plus industry classification from the company profile.
+- **Jobs:**
+  - the nightly price job uses Upstox by default (`PRICE_SOURCE`) and refreshes the security master first;
+  - a weekly fundamentals job runs on Saturdays at 07:30 IST;
+  - new commands: `make ingest ARGS="security-master-upstox"` and `"fundamentals-upstox"`.
+- **Not in the free data:** borrowings, capex, pledges and bank asset-quality ratios, so 10 of the 27 factors stay empty (see `docs/VENDORS.md`).
+
+**Fixes from an independent correctness review:**
+- **Percentile fallback:** a small industry's stocks are now ranked against their whole sector (or the whole universe), not only against each other.
+- **Market cap and P/E:** share counts are scaled by later splits and bonuses, so market cap and P/E survive a bonus. P/E is now market cap ÷ TTM PAT; EPS growth uses adjusted EPS, or PAT growth when no EPS is available.
+- **Total returns:** an action whose ex-date falls on a non-trading day is still applied.
+- **Revenue YoY:** needs 8 consecutive quarters.
+- **Point in time:** the boundary is strict, matching the SQL cutoff.
+- **Interest cover:** a debt-free loss-maker scores 0, not 100.
+- **Price gate:** a day with both NSE and BSE prices is counted once.
+- **Budget caps:** batches still in flight count against the caps, and there is a new per-run cap, `BUDGET__PER_RUN_USD`, default $5 (migration 0011).
+- **Quote check:** the stated unit must sit next to each target number, and numbers inside FY, Q or H labels are ignored.
+- **URL fetching:** every redirect is re-checked against https, the rule-5 blocklist (including a trailing-dot host) and local or IP hosts; this now applies to news feeds too.
+- **Job overlap:** price runs can't overlap (advisory lock), and the 23:30 screen waits for prices to finish.
+- **Extraction retries:** only failed parts are resent, and every attempt keeps its own audit row.
+- **Momentum:** still uses price returns. Recorded as a deviation in SPEC section 5.
+
+**Security:**
+- `autobahn` (a `kiteconnect` dependency) is forced to 26.11.2 to fix 3 known vulnerabilities.
+- pip-audit and npm audit now report none.
+
 ## 2026-11-25 — Phase 2: factor engine, Screener, Weights Studio
 
 - `services/factors/definitions.yaml`: 27 factors in 7 families, each with a formula, a direction and which stock types it applies to; the canonical fundamentals fields every vendor adapter must map to. `presets.yaml`: the SPEC's Safe, Balanced and Risky weights, default gates and agent weights.

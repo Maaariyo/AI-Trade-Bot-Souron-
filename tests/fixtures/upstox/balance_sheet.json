@@ -1,0 +1,200 @@
+{
+  "status": "success",
+  "data": {
+    "type": "consolidated",
+    "time_period": "yearly",
+    "units_in": "crore",
+    "history": [
+      {
+        "total_asset": 1950121,
+        "total_liability": 940495,
+        "period": "Mar 2025"
+      },
+      {
+        "total_asset": 1755986,
+        "total_liability": 830198,
+        "period": "Mar 2024"
+      },
+      {
+        "total_asset": 1607431,
+        "total_liability": 778550,
+        "period": "Mar 2023"
+      },
+      {
+        "total_asset": 1499665,
+        "total_liability": 610681,
+        "period": "Mar 2022"
+      }
+    ],
+    "full_statement": [
+      {
+        "particular": "Non-Current Assets",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 1450851
+          },
+          {
+            "period": "Mar 2024",
+            "value": 1285886
+          },
+          {
+            "period": "Mar 2023",
+            "value": 1182135
+          },
+          {
+            "period": "Mar 2022",
+            "value": 1152646
+          }
+        ]
+      },
+      {
+        "particular": "Current Assets",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 499270
+          },
+          {
+            "period": "Mar 2024",
+            "value": 470100
+          },
+          {
+            "period": "Mar 2023",
+            "value": 425296
+          },
+          {
+            "period": "Mar 2022",
+            "value": 347019
+          }
+        ]
+      },
+      {
+        "particular": "Total Assets",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 1950121
+          },
+          {
+            "period": "Mar 2024",
+            "value": 1755986
+          },
+          {
+            "period": "Mar 2023",
+            "value": 1607431
+          },
+          {
+            "period": "Mar 2022",
+            "value": 1499665
+          }
+        ]
+      },
+      {
+        "particular": "Current Liabilities",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 453737
+          },
+          {
+            "period": "Mar 2024",
+            "value": 397367
+          },
+          {
+            "period": "Mar 2023",
+            "value": 395743
+          },
+          {
+            "period": "Mar 2022",
+            "value": 308662
+          }
+        ]
+      },
+      {
+        "particular": "Net Current Asset",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 45533
+          },
+          {
+            "period": "Mar 2024",
+            "value": 72733
+          },
+          {
+            "period": "Mar 2023",
+            "value": 29553
+          },
+          {
+            "period": "Mar 2022",
+            "value": 38357
+          }
+        ]
+      },
+      {
+        "particular": "Non-Current Liabilities",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 486758
+          },
+          {
+            "period": "Mar 2024",
+            "value": 432831
+          },
+          {
+            "period": "Mar 2023",
+            "value": 382807
+          },
+          {
+            "period": "Mar 2022",
+            "value": 302019
+          }
+        ]
+      },
+      {
+        "particular": "Equity Capital",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 1009626
+          },
+          {
+            "period": "Mar 2024",
+            "value": 925788
+          },
+          {
+            "period": "Mar 2023",
+            "value": 828881
+          },
+          {
+            "period": "Mar 2022",
+            "value": 888984
+          }
+        ]
+      },
+      {
+        "particular": "Total Equity & Liabilities",
+        "history": [
+          {
+            "period": "Mar 2025",
+            "value": 1950121
+          },
+          {
+            "period": "Mar 2024",
+            "value": 1755986
+          },
+          {
+            "period": "Mar 2023",
+            "value": 1607431
+          },
+          {
+            "period": "Mar 2022",
+            "value": 1499665
+          }
+        ]
+      }
+    ]
+  }
+}

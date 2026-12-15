@@ -139,7 +139,7 @@ def add_manual(
         ).fetchall()
     ]
     low, high = sorted((target_low, target_high))
-    result = check_quote(quote, pages, sorted({low, high}))
+    result = check_quote(quote, pages, sorted({low, high}), unit_stated=unit)
     if not result.verified:
         raise ReviewError(f"quote check failed: {result.flag}")
     c_low, c_unit = canonical(low, unit)

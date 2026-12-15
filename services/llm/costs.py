@@ -66,14 +66,28 @@ def spend_since(conn: psycopg.Connection[TupleRow], since: datetime) -> Decimal:
     return Decimal(row[0]) if row else Decimal(0)
 
 
+def reserved_usd(conn: psycopg.Connection[TupleRow]) -> Decimal:
+    """Worst-case cost of submitted batch requests not yet collected (and so not billed)."""
+    row = conn.execute(
+        "SELECT coalesce(sum(estimate_usd), 0) FROM extraction_runs WHERE status = 'SUBMITTED'"
+    ).fetchone()
+    return Decimal(row[0]) if row else Decimal(0)
+
+
 def check_budget(
     conn: psycopg.Connection[TupleRow], settings: Settings, estimate_usd: Decimal, *, now: datetime
 ) -> None:
+    """Refuse a run over the per-run cap, or one that would pass the daily or monthly cap
+    counting billed spend plus the estimates of batches still in flight."""
     if settings.kill_switch:
         raise BudgetExceeded("kill switch is on; no LLM calls")
+    run_cap = Decimal(str(settings.budget.per_run_usd))
+    if estimate_usd > run_cap:
+        raise BudgetExceeded(f"per-run cap ${run_cap}: this run could cost ${estimate_usd:.4f}")
     today = now.astimezone(IST).date()
-    day_spend = spend_since(conn, _ist_start(today))
-    month_spend = spend_since(conn, _ist_start(today.replace(day=1)))
+    reserved = reserved_usd(conn)
+    day_spend = spend_since(conn, _ist_start(today)) + reserved
+    month_spend = spend_since(conn, _ist_start(today.replace(day=1))) + reserved
     day_cap = Decimal(str(settings.budget.per_day_usd))
     month_cap = Decimal(str(settings.budget.per_month_usd))
     if day_spend + estimate_usd > day_cap:

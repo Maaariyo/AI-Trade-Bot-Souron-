@@ -48,6 +48,47 @@ def normalise(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+# A number, an optional range end, and the unit word that follows. Numbers that
+# are part of a label (FY27, Q3, H1) are skipped by the look-behind.
+_QUANTITY = re.compile(
+    r"(?P<pre>(?:rs\.?|inr|\u20b9)\s*)?"
+    r"(?<![a-z0-9.])(?P<a>\d[\d,]*(?:\.\d+)?)"
+    r"(?:\s*(?:-|to)\s*(?:rs\.?\s*|\u20b9\s*)?(?P<b>\d[\d,]*(?:\.\d+)?))?"
+    r"\s*(?P<unit>%|per\s?cent|percent|lakh\s+crores?|lakhs?\s+cr\b|crores?|cr\b|lakhs?|lacs?|x\b|times)?",
+    re.IGNORECASE,
+)
+_UNIT_WORDS = {
+    "percent": ("%", "percent", "per cent", "percent"),
+    "inr_crore": ("crore", "crores", "cr"),
+    "inr_lakh": ("lakh", "lakhs", "lac", "lacs"),
+    "times": ("x", "times"),
+}
+
+
+def quantities_in(text: str) -> list[tuple[set[Decimal], str | None, bool]]:
+    """(numbers, unit word, currency prefix) for each quantity in the text."""
+    norm = unicodedata.normalize("NFKC", text).translate(_TRANSLATE).lower()
+    out: list[tuple[set[Decimal], str | None, bool]] = []
+    for m in _QUANTITY.finditer(norm):
+        nums = {Decimal(g.replace(",", "")) for g in (m.group("a"), m.group("b")) if g}
+        unit = re.sub(r"\s+", " ", m.group("unit")).strip() if m.group("unit") else None
+        out.append((nums, unit, bool(m.group("pre"))))
+    return out
+
+
+def stated_with_unit(quote: str, target: Decimal, unit_stated: str) -> bool:
+    """True if the quote states `target` with the expected unit next to it."""
+    for nums, unit, currency in quantities_in(quote):
+        if target not in nums:
+            continue
+        if unit_stated == "inr":
+            if (currency and unit is None) or unit in ("rupees",):
+                return True
+        elif unit is not None and unit in _UNIT_WORDS.get(unit_stated, ()):
+            return True
+    return False
+
+
 def numbers_in(text: str) -> set[Decimal]:
     out: set[Decimal] = set()
     for raw in _NUMBER.findall(unicodedata.normalize("NFKC", text)):
@@ -71,6 +112,7 @@ def check_quote(
     targets: list[Decimal],
     *,
     claimed_page: int | None = None,
+    unit_stated: str | None = None,
 ) -> CheckResult:
     """Verify one row against the document's page texts (page 1 is pages[0])."""
     needle = normalise(quote)
@@ -88,6 +130,13 @@ def check_quote(
     if missing:
         listed = ", ".join(str(m) for m in missing)
         return CheckResult(False, found, f"target {listed} not in quote")
+    if unit_stated is not None:
+        wrong = [t for t in targets if not stated_with_unit(quote, t, unit_stated)]
+        if wrong:
+            listed = ", ".join(str(m) for m in wrong)
+            return CheckResult(
+                False, found, f"target {listed} is not stated as {unit_stated} in the quote"
+            )
     note = None
     if claimed_page is not None and found is not None and found != claimed_page:
         note = f"page corrected from {claimed_page} to {found}"

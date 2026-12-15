@@ -64,6 +64,21 @@ def test_wrong_page_is_corrected_not_rejected() -> None:
     assert result.flag == "page corrected from 1 to 2"
 
 
+def test_unit_must_sit_next_to_the_number() -> None:
+    page = ["Our EBITDA margin should be 18-20% in FY27, and capex Rs 1.2 lakh crore."]
+    quote = "Our EBITDA margin should be 18-20% in FY27"
+    ok = check_quote(quote, page, [Decimal(18), Decimal(20)], unit_stated="percent")
+    assert ok.verified
+    as_crore = check_quote(quote, page, [Decimal(18), Decimal(20)], unit_stated="inr_crore")
+    assert not as_crore.verified and "not stated as inr_crore" in (as_crore.flag or "")
+    fy = check_quote(quote, page, [Decimal(27)], unit_stated="percent")
+    assert not fy.verified  # the 27 of FY27 is a label, not a target
+    lakh_crore = check_quote(
+        "capex Rs 1.2 lakh crore", page, [Decimal("1.2")], unit_stated="inr_crore"
+    )
+    assert not lakh_crore.verified  # 1.2 lakh crore is not 1.2 crore
+
+
 def test_short_quote_cannot_verify() -> None:
     assert check_quote("15-18%", PAGES, [Decimal(15)]).flag == "quote too short to verify"
 
@@ -115,10 +130,28 @@ def test_exchange_sites_are_never_fetched() -> None:
         "https://www.bseindia.com/xml-data/corpfiling/AttachLive/x.pdf",
         "https://nsearchives.nseindia.com/corporate/x.pdf",
     ):
-        with pytest.raises(DocumentError, match="Download the PDF yourself"):
+        with pytest.raises(DocumentError, match="Download the file yourself"):
             fetch_pdf(url)
     with pytest.raises(DocumentError, match="https"):
         fetch_pdf("http://ir.example.com/call.pdf")
+    with pytest.raises(DocumentError, match="not fetched automatically"):
+        fetch_pdf("https://www.nseindia.com./x.pdf")  # trailing dot
+    for local in ("https://localhost/x.pdf", "https://127.0.0.1/x.pdf", "https://intranet/x.pdf"):
+        with pytest.raises(DocumentError):
+            fetch_pdf(local)
+
+
+def test_redirects_are_rechecked() -> None:
+    import urllib.request
+
+    from services.ingest.safe_fetch import FetchRefused, _CheckedRedirects
+
+    req = urllib.request.Request("https://ir.example.com/call.pdf")
+    handler = _CheckedRedirects()
+    with pytest.raises(FetchRefused, match="not fetched automatically"):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://www.bseindia.com/x.pdf")
+    with pytest.raises(FetchRefused, match="https"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://ir.example.com/x.pdf")
 
 
 @pytest.mark.integration
@@ -246,6 +279,26 @@ def test_submit_refuses_over_budget(db: Conn) -> None:
 
 
 @pytest.mark.integration
+def test_in_flight_batches_count_against_the_cap(db: Conn) -> None:
+    doc1 = _load_doc(db)
+    capped = Settings(_env_file=None, budget={"per_day_usd": 0.006, "per_month_usd": 1.0})
+    submit(db, FakeBatches(), capped, now=NOW)  # about $0.004 reserved, not yet billed
+    add_document(
+        db,
+        isin="INE009A01021",
+        doc_type="TRANSCRIPT",
+        doc_date=date(2026, 11, 11),
+        pdf=make_pdf(["Another call. We expect revenue growth of 10% in FY27."]),
+    )
+    with pytest.raises(BudgetExceeded, match="daily cap"):
+        submit(db, FakeBatches(), capped, now=NOW)
+    assert doc1 > 0
+    per_run = Settings(_env_file=None, budget={"per_run_usd": 0.000001})
+    with pytest.raises(BudgetExceeded, match="per-run cap"):
+        submit(db, FakeBatches(), per_run, now=NOW)
+
+
+@pytest.mark.integration
 def test_collect_verifies_good_rows_and_flags_planted_ones(db: Conn) -> None:
     _load_doc(db)
     fake = FakeBatches()
@@ -296,3 +349,9 @@ def test_collect_handles_bad_outcomes(db: Conn, reply: SimpleNamespace, status: 
     assert db.execute("SELECT count(*) FROM mgmt_guidance").fetchone() == (0,)
     if status == "FAILED":
         assert len(pending_documents(db)) == 1  # failed documents can be resubmitted
+        retry = FakeBatches()
+        submit(db, retry, SETTINGS, now=NOW)
+        assert retry.requests[0]["custom_id"].endswith("-try2")
+        runs = db.execute("SELECT custom_id, status FROM extraction_runs ORDER BY id").fetchall()
+        assert runs[0][1] == "FAILED" and runs[1][1] == "SUBMITTED"  # first attempt kept
+        assert pending_documents(db) == []

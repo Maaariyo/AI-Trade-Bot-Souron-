@@ -43,6 +43,7 @@ class FundamentalRow:
     value: Decimal
     unit: Unit
     available_from: datetime
+    estimated: bool = False  # available_from is a deadline estimate, not a filing time
 
     def __post_init__(self) -> None:
         if self.available_from.tzinfo is None:
@@ -121,6 +122,7 @@ def upsert_fundamentals(
             r.unit,
             r.available_from,
             source,
+            r.estimated,
         )
         for r in rows
     ]
@@ -130,10 +132,11 @@ def upsert_fundamentals(
         cur.executemany(
             """
             INSERT INTO fundamentals (isin, period_end, period_type, statement, field, value,
-                unit, available_from, source)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                unit, available_from, source, available_from_estimated)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (isin, period_end, period_type, statement, field, source, available_from)
-            DO UPDATE SET value = EXCLUDED.value, unit = EXCLUDED.unit, ingested_at = now()
+            DO UPDATE SET value = EXCLUDED.value, unit = EXCLUDED.unit,
+                available_from_estimated = EXCLUDED.available_from_estimated, ingested_at = now()
             """,
             params,
         )

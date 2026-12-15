@@ -63,6 +63,13 @@ def test_total_return_unadjusted_prices() -> None:
     assert tri[-1][1] == 100
 
 
+def test_action_on_a_non_trading_day_still_applies() -> None:
+    # 1:2 split ex on 4 Mar (no trade that day); closes 1,000 on 3 Mar and 500 on 5 Mar.
+    closes = [(date(2026, 3, 3), 1_000), (date(2026, 3, 5), 500)]
+    tri = total_return_index(closes, [_split(date(2026, 3, 4), 1, 2)], prices_split_adjusted=False)
+    assert tri[-1][1] == 100
+
+
 def test_total_return_split_adjusted_prices() -> None:
     # Prices already divided by a later 1:5 split, so the dividend is scaled too: 100 / 5 = 20.
     closes = [(D0, 2_000), (D1, 1_980), (D2, 1_990)]

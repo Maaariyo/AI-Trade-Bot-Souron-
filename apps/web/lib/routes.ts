@@ -11,7 +11,7 @@ export const SCREENS: readonly Screen[] = [
   {
     href: "/",
     label: "Dashboard",
-    phase: "Phase 6",
+    phase: "Phase 6 (alerts built; market panels later)",
     summary:
       "Nifty 50 and Nifty 500, a sector heatmap, today's verdicts by conviction, watchlist changes and alerts.",
   },
@@ -32,13 +32,13 @@ export const SCREENS: readonly Screen[] = [
   {
     href: "/guidance",
     label: "Guidance",
-    phase: "Phase 1b",
+    phase: "Phase 1b (built)",
     summary: "Review management targets extracted from transcripts.",
   },
   {
     href: "/runs",
     label: "Runs",
-    phase: "Phase 6",
+    phase: "Phase 6 (built)",
     summary:
       "The council queue: status per round, tokens, searches, cost and served model.",
   },
@@ -52,14 +52,14 @@ export const SCREENS: readonly Screen[] = [
   {
     href: "/audit",
     label: "Audit",
-    phase: "Phase 6",
+    phase: "Phase 6 (built)",
     summary:
       "Read-only audit log: pack and prompt hashes, models, raw outputs, verifier labels.",
   },
   {
     href: "/settings",
     label: "Settings",
-    phase: "Phase 6",
+    phase: "Phase 6 (built)",
     summary:
       "Connect Kite, schedules, budget caps, the kill switch and the mode.",
   },

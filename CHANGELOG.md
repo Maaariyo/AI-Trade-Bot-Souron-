@@ -1,5 +1,56 @@
 # Changelog
 
+## 2026-12-15 — Phase 6: nightly pipeline, cost caps, audit
+
+Built and tested against a fake Claude API and a fake Batches API. No live call has been made, because no API key is set here.
+
+- **Nightly pipeline** (`services/worker/nightly.py`, `make nightly`, worker on weekdays at 23:15 IST):
+  - Steps: token check → prices → news → screen → council list → admission → council on the Batches API, each recorded in `nightly_runs`.
+  - Skipped with a `nightly_skipped` alert when Kite (or the Upstox token) isn't valid or the day's prices failed. Paused quietly from Settings.
+  - Council list: the watchlist, then stocks with a material filing in the last 30 hours, then the top 50 of the screen. Stocks with a verdict today are dropped; capped at 80.
+  - Admission: as many stocks as 90% of the day's and month's remaining room covers, at $0.60 a stock until 10 batch runs give a measured mean. The rest are deferred with a `cost_cap_hit` alert.
+  - `--dry-run` lists and admits for free; `--standard` skips batching.
+- **Batch gateway** (`services/council/batch.py`):
+  - Every stock's agent loop shares one stream of Message Batches. Calls gather into a batch, and each result goes back to the thread that asked, so Round 1, the verifier, Rounds 2 and 3 and the Chair all batch.
+  - The pack cache uses the 1-hour lifetime.
+  - At 06:00 IST, unsubmitted calls go to the standard API and batches in flight are cancelled; handed-back calls are resent after a fresh budget check.
+  - `invalid_request_error` fails the agent like a 400; expired or errored results are resent.
+  - A batch whose results can't be read, or whose API is unreachable after the deadline, is given up on, with a hold for its full estimate. `reconcile_orphans` later records what it billed (skipping results already used) and releases the hold. The same path settles a crashed run's batches.
+- **Budget** (`services/llm/costs.py`, migration 0015):
+  - Every call reserves its worst case in `llm_holds` under an advisory lock, so concurrent runs and processes see each other's spend in flight.
+  - Caps in `.env` are ceilings; Settings can only lower them. The kill switch is on if `.env` or Settings says so.
+  - The first refusal aborts the run with no verdict. How each run ended goes to `council_run_outcomes` (append-only).
+  - 1-hour cache writes are priced at 2×.
+- **Append-only at the database level:**
+  - Migrations create `nivesh_app` and revoke UPDATE, DELETE and TRUNCATE on every audit table, plus writes on `schema_migrations`.
+  - The api and worker now run as the login role `nivesh_svc`, and migrations run as the owner (`MIGRATION_DATABASE_URL`).
+  - `make test-role` runs the suite as the restricted role.
+- **Queue** (`services/worker/queue.py`): on-demand re-runs from the UI or CLI, one open request per stock, run every minute on the standard API. The kill switch leaves them queued, and stale work is marked failed at startup.
+- **API:**
+  - `/runs/queue` (list; POST to re-run), `/runs/nightly` and `/runs/nightly/{id}`, `/runs/{id}/calls`.
+  - `/audit/runs`, `/audit/runs/{id}` and `/audit/runs/{id}/export`, all read only.
+  - `/settings`, with PUT `kill-switch`, `caps` and `nightly`, every change logged to `settings_events`.
+  - `/watchlist` (GET, PUT, DELETE).
+  - `/health` reports the effective kill switch.
+- **Web:**
+  - `/runs`: queue, nightly runs, per-round and per-call detail, re-run form.
+  - `/audit`: completeness check, hashes, models, raw outputs, labels, calc calls, JSON export.
+  - `/settings`: kill switch, caps, nightly capacity and pause, schedules, Connect Kite, keys set or not, change log.
+  - Dashboard: alerts, Connect Kite banner, last nightly run.
+  - The Stock Council page's Re-run and Watchlist buttons now work.
+- **Fixes found while testing:**
+  - The council list filtered `status = 'active'` against an upper-case column.
+  - A failed batch bookkeeping insert could strand the calls of a second chunk.
+  - Unreadable batch results were retried until the deadline with no cap.
+- **Tests:**
+  - 417 pytest pass, 50 of them new: 16 batch gateway, 14 nightly and queue, 11 Phase 6 API, 7 budget, 2 database role.
+  - The whole suite also passes as `nivesh_app` (`make test-role`).
+  - 30 vitest pass, 9 new.
+  - `aggregate.py` stays at 100% branch coverage.
+  - Ruff, mypy strict, eslint, tsc and `next build` are clean.
+  - A Playwright check against a seeded database, with the API running as `nivesh_svc`, drove the kill switch, caps (lowering and the over-ceiling refusal), re-run and duplicate refusal, the watchlist toggle and the audit export, with no console errors and no overflow at phone width.
+- **Flag:** at the default $25-a-day cap, about 37 stocks fit a night at the $0.60 estimate; 70 need about $47 a day. See SPEC Phase 6, as built.
+
 ## 2026-12-08 — Phase 5: verifier, debate, Chair, verdict and the Stock Council page
 
 Built and tested against a fake Claude API. No live call has been made, because no API key is set here.

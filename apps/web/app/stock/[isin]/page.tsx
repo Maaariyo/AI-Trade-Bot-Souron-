@@ -7,6 +7,7 @@ import { apiGet } from "@/lib/api";
 import { type CouncilView, TABS, tabOf } from "@/lib/council";
 import { isValidIsin } from "@/lib/isin";
 
+import { CouncilActions } from "./council-actions";
 import { TabBody } from "./tabs";
 import { AgentStrip, BottomRow, Footer, Header, VerdictCard } from "./verdict";
 
@@ -24,17 +25,19 @@ async function Council({ params, searchParams }: Props) {
     return <p className="text-sm text-down">▼ {isin} is not a valid ISIN.</p>;
   }
   const run = one(query.run);
-  const view = await apiGet<CouncilView>(
-    run && /^\d+$/.test(run) ? `/council/runs/${run}` : `/council/${isin}/latest`,
-  );
+  const [view, watchlist] = await Promise.all([
+    apiGet<CouncilView>(run && /^\d+$/.test(run) ? `/council/runs/${run}` : `/council/${isin}/latest`),
+    apiGet<{ isin: string }[]>("/watchlist"),
+  ]);
   if (view === null || view.isin !== isin) {
     return (
       <div className="space-y-2 text-sm">
         <p className="font-mono">ISIN {isin}</p>
         <p className="text-muted">
-          No council verdict for this stock yet, or the API is unreachable. Run{" "}
+          No council verdict for this stock yet, or the API is unreachable. Queue a run here, or run{" "}
           <code>make council ISIN={isin}</code> (docs/DATA.md).
         </p>
+        <CouncilActions isin={isin} watched={watchlist?.some((w) => w.isin === isin) ?? false} />
         <p className="text-xs text-muted">{DISCLAIMER}</p>
       </div>
     );
@@ -45,7 +48,7 @@ async function Council({ params, searchParams }: Props) {
     <div className="space-y-6">
       <Header view={view} />
       <div className="grid gap-6 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <VerdictCard view={view} />
+        <VerdictCard view={view} watched={watchlist?.some((w) => w.isin === isin) ?? false} />
         <AgentStrip view={view} />
       </div>
       <nav aria-label="Council tabs" className="overflow-x-auto border-b border-line">

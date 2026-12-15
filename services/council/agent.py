@@ -22,6 +22,12 @@ with `output_config.format`. In "auto" mode, if the combined call is refused
 that way, the agent switches to two calls: research with the tools and no
 schema, then formatting with the schema and only calc. Sources found in the
 research call still count for the validator.
+
+Transport (Phase 6). Calls go through `ctx.transport` (transport.py): the standard API,
+or the nightly batch gateway. In batch mode a call carries no server-side fallback, the
+data pack is cached with the 1-hour TTL, the budget hold covers the batch's lifetime, and
+the call is priced at the batch rate. A call the batch couldn't serve is logged and sent
+again on the standard API.
 """
 
 import base64
@@ -34,10 +40,10 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NoReturn
 from urllib.parse import urlparse
 
 import anthropic
@@ -51,20 +57,23 @@ from services.council.datapack import DataPack, build_pack, store_pack
 from services.council.schemas import AgentId, AgentOpinion, OpinionOut, output_schema
 from services.council.tools import dcf
 from services.council.tools.calc import TOOL_DEFINITION, TOOL_NAME, Calculator
+from services.council.transport import (
+    BatchRequestError,
+    ResendStandard,
+    Served,
+    Transport,
+    as_transport,
+)
+from services.council.transport import MessagesAPI as MessagesAPI
 from services.council.validator import PackIndex, Sources, validate
-from services.llm.costs import BudgetExceeded, Usage, check_budget, cost_usd, record_usage
+from services.llm.costs import BudgetExceeded, Hold, Usage, cost_usd, record_usage, release
+from services.llm.costs import reserve as hold_budget
 
 AGENTS_DIR = Path(__file__).parent / "agents"
 CHARS_PER_TOKEN = 3
 SEARCH_RESULT_TOKENS = 4_000  # worst-case allowance per search for the budget estimate
 MAX_DOMAINS = 64
 MAX_PDF_CHARS = 2_000_000
-
-
-class MessagesAPI(Protocol):
-    """`anthropic.Anthropic().beta.messages`, or a fake in tests."""
-
-    def create(self, **kwargs: Any) -> Any: ...
 
 
 COUNCIL: tuple[AgentId, ...] = (
@@ -238,6 +247,10 @@ def usage_of(response: Any) -> Usage:
         web_fetch_requests=getattr(stu, "web_fetch_requests", 0) or 0,
         thinking_tokens=getattr(getattr(u, "output_tokens_details", None), "thinking_tokens", 0)
         or 0,
+        cache_write_1h_tokens=getattr(
+            getattr(u, "cache_creation", None), "ephemeral_1h_input_tokens", 0
+        )
+        or 0,
     )
 
 
@@ -248,7 +261,7 @@ def usage_of(response: Any) -> Usage:
 class RunContext:
     conn: psycopg.Connection[TupleRow]
     settings: Settings
-    api: MessagesAPI
+    api: MessagesAPI | Transport
     run_id: int
     pack: DataPack
     index: PackIndex
@@ -261,6 +274,15 @@ class RunContext:
     # Each agent's calc and valuation tools, kept across rounds so an id from Round 1
     # (a logged result) stays citable later and new ids never collide with it.
     tools: dict[str, tuple[Calculator, dcf.DcfTools | None]] = field(default_factory=dict)
+    transport: Transport = field(init=False)
+    cache_ttl: str | None = field(init=False)  # "1h" for runs that start in batch mode
+    # The first budget refusal in this run. Once set, every later call stops before it is
+    # made, and the orchestrator aborts the run (CLAUDE.md rule 7).
+    budget_stop: str | None = None
+
+    def __post_init__(self) -> None:
+        self.transport = as_transport(self.api)
+        self.cache_ttl = "1h" if self.transport.accepts_batch() else None
 
     def tools_for(self, agent_id: str) -> tuple[Calculator, dcf.DcfTools | None]:
         with self.lock:
@@ -270,22 +292,28 @@ class RunContext:
                 self.tools[agent_id] = (Calculator(values), valuation)
             return self.tools[agent_id]
 
-    def reserve(self, estimate: Decimal) -> None:
-        """Check the caps counting calls in flight, then hold the estimate until the call
-        returns. Raises BudgetExceeded."""
+    def reserve(
+        self, estimate: Decimal, *, ref: str = "", ttl: timedelta = timedelta(hours=1)
+    ) -> Hold:
+        """Check the caps counting every call in flight (this run's and other runs'), then
+        hold the estimate until the call is billed. Raises BudgetExceeded."""
         with self.lock:
-            check_budget(
+            hold = hold_budget(
                 self.conn,
                 self.settings,
-                estimate + self.reserved_usd,
+                estimate,
                 now=self.now(),
-                run_spent_usd=self.spent_usd,
+                ref=ref or f"run{self.run_id}",
+                ttl=ttl,
+                run_spent_usd=self.spent_usd + self.reserved_usd,
             )
             self.reserved_usd += estimate
+            return hold
 
-    def settle(self, estimate: Decimal, cost: Decimal) -> None:
+    def settle(self, hold: Hold, cost: Decimal) -> None:
         with self.lock:
-            self.reserved_usd -= estimate
+            release(self.conn, hold)
+            self.reserved_usd -= hold.estimate_usd
             self.spent_usd += cost
 
 
@@ -368,10 +396,13 @@ class _Agent:
 
     def pack_block(self) -> dict[str, Any]:
         p = self.ctx.pack
+        cache: dict[str, str] = {"type": "ephemeral"}
+        if self.ctx.cache_ttl:
+            cache["ttl"] = self.ctx.cache_ttl
         return {
             "type": "text",
             "text": f'<data_pack sha256="{p.sha256}">\n{p.text}\n</data_pack>',
-            "cache_control": {"type": "ephemeral"},
+            "cache_control": cache,
         }
 
     def task(self) -> str:
@@ -385,12 +416,21 @@ class _Agent:
             head += f"\nWeb search is limited to: {', '.join(self.ctx.search_domains)}."
         return head
 
-    def _estimate(self, params: dict[str, Any]) -> tuple[Decimal, int]:
+    def _estimate(self, params: dict[str, Any], *, batch: bool = False) -> tuple[Decimal, int]:
+        """Worst case: the whole prompt uncached except the data pack, which is written
+        to the cache (the dearer case), every search and fetch used, max_tokens out."""
         council = self.ctx.settings.council
         chars = sum(
             len(json.dumps(jsonable(params[k]), ensure_ascii=False))
             for k in ("system", "messages", "tools", "output_config")
             if k in params
+        )
+        cached = sum(
+            len(str(b.get("text", ""))) // CHARS_PER_TOKEN
+            for m in jsonable(params["messages"])
+            if isinstance(m.get("content"), list)
+            for b in m["content"]
+            if isinstance(b, dict) and b.get("cache_control")
         )
         n_search = sum(
             t.get("max_uses", 0) for t in params.get("tools", []) if t.get("name") == "web_search"
@@ -403,10 +443,15 @@ class _Agent:
             + n_search * SEARCH_RESULT_TOKENS
             + n_fetch * council.fetch_max_content_tokens
         )
+        cached = min(cached, tokens)
         usage = Usage(
-            input_tokens=tokens, output_tokens=params["max_tokens"], web_search_requests=n_search
+            input_tokens=tokens - cached,
+            output_tokens=params["max_tokens"],
+            web_search_requests=n_search,
+            cache_write_tokens=cached,
+            cache_write_1h_tokens=cached if self.ctx.cache_ttl == "1h" else 0,
         )
-        return cost_usd(self.ctx.settings, self.model, usage, batch=False), tokens
+        return cost_usd(self.ctx.settings, self.model, usage, batch=batch), tokens
 
     def _audit_messages(self, messages: list[dict[str, Any]]) -> Any:
         dumped = jsonable(messages)
@@ -425,6 +470,7 @@ class _Agent:
         cost: Decimal,
         error: str | None,
         latency_ms: int | None = None,
+        served: Served | None = None,
     ) -> None:
         ctx = self.ctx
         ctx.conn.execute(
@@ -433,9 +479,9 @@ class _Agent:
                 schema_sha256, model_requested, model_served, effort, tools, request_messages,
                 response, stop_reason, error, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, web_search_requests, web_fetch_requests, cost_usd, at,
-                thinking_tokens, latency_ms)
+                thinking_tokens, latency_ms, batch_id, batch_custom_id)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s)
+                %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 ctx.run_id,
@@ -463,17 +509,36 @@ class _Agent:
                 ctx.now(),
                 usage.thinking_tokens,
                 latency_ms,
+                served.batch_id if served else None,
+                served.custom_id if served else None,
             ),
         )
 
     def call(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], with_schema: bool
     ) -> Any:
-        """One API call, after the budget and prompt-size checks."""
-        ctx, council = self.ctx, self.ctx.settings.council
-        self.seq += 1
-        if self.seq > council.max_calls_per_agent:
-            raise _Stop("FAILED", f"more than {council.max_calls_per_agent} calls")
+        """One API call, after the budget and prompt-size checks. A batched call the batch
+        couldn't serve is logged and sent again on the standard API."""
+        batch = self.ctx.transport.accepts_batch()
+        while True:
+            self.seq += 1
+            limit = self.ctx.settings.council.max_calls_per_agent
+            if self.seq > limit:
+                raise _Stop("FAILED", f"more than {limit} calls")
+            try:
+                return self._send(messages, tools, with_schema, batch=batch)
+            except ResendStandard:
+                batch = False
+
+    def params(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        with_schema: bool,
+        *,
+        batch: bool,
+    ) -> dict[str, Any]:
+        council = self.ctx.settings.council
         output_config: dict[str, Any] = {"effort": self.effort}
         if with_schema:
             output_config["format"] = {"type": "json_schema", "schema": self.schema}
@@ -486,10 +551,23 @@ class _Agent:
         }
         if tools:
             params["tools"] = tools
-        if self.model in council.fallback_models:
+        # A batch request can't carry `fallbacks` (transport.py).
+        if not batch and self.model in council.fallback_models:
             params["betas"] = [council.fallback_beta]
             params["fallbacks"] = "default"
-        estimate, tokens = self._estimate(params)
+        return params
+
+    def _send(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        with_schema: bool,
+        *,
+        batch: bool,
+    ) -> Any:
+        ctx, council = self.ctx, self.ctx.settings.council
+        params = self.params(messages, tools, with_schema, batch=batch)
+        estimate, tokens = self._estimate(params, batch=batch)
         ceiling = council.prompt_token_ceiling.get(self.model)
         if ceiling is not None and tokens > ceiling:
             raise _Stop(
@@ -497,49 +575,85 @@ class _Agent:
                 f"prompt could reach {tokens} tokens; {self.model} is capped "
                 f"at {ceiling} (CLAUDE.md)",
             )
+        ref = f"run{ctx.run_id}-{self.agent_id}-r{self.round_no}-{self.seq}"
+        if ctx.budget_stop is not None:
+            raise _Stop("BUDGET", f"run stopped: {ctx.budget_stop}")
         try:
-            ctx.reserve(estimate)
+            hold = ctx.reserve(estimate, ref=ref, ttl=ctx.transport.hold_ttl(batch))
         except BudgetExceeded as e:
+            with ctx.lock:
+                ctx.budget_stop = ctx.budget_stop or str(e)
             raise _Stop("BUDGET", str(e)) from None
         cost = Decimal(0)
         started = time.monotonic()
         try:
             try:
-                response = ctx.api.create(**params)
+                served = ctx.transport.send(params, batch=batch, ref=ref)
+            except ResendStandard as e:
+                note = Served(None, True, e.batch_id, e.custom_id)
+                self._record_call(
+                    params,
+                    None,
+                    Usage(),
+                    Decimal(0),
+                    f"batch: {e}; resent on the standard API",
+                    _ms(started),
+                    note,
+                )
+                raise
             except anthropic.BadRequestError as e:
-                self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started))
-                if (
-                    "citation" in str(e).lower()
-                    and with_schema
-                    and any(t.get("name") == "web_search" for t in tools)
-                ):
-                    raise _SplitNeeded from None
-                raise _Stop("FAILED", f"API refused the request: {e}") from None
+                self._refused(params, str(e), with_schema, tools, started, None)
+            except BatchRequestError as e:
+                note = Served(None, True, e.batch_id, e.custom_id)
+                if e.invalid:
+                    self._refused(params, str(e), with_schema, tools, started, note)
+                self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started), note)
+                raise _Stop("FAILED", f"API error: {e}") from None
             except anthropic.APIError as e:
                 self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started))
                 raise _Stop("FAILED", f"API error: {e}") from None
             latency = _ms(started)
+            response = served.message
             usage = usage_of(response)
-            served = getattr(response, "model", None) or self.model
+            served_model = getattr(response, "model", None) or self.model
             cost = record_usage(
                 ctx.conn,
                 ctx.settings,
                 purpose=f"council:{self.agent_id}",
-                request_ref=f"run{ctx.run_id}-{self.agent_id}-r{self.round_no}-{self.seq}",
+                request_ref=ref,
                 model_requested=self.model,
-                model_served=served,
+                model_served=served_model,
                 usage=usage,
-                batch=False,
+                batch=served.batch,
                 at=ctx.now(),
             )
         finally:
-            ctx.settle(estimate, cost)
+            ctx.settle(hold, cost)
         self.cost += cost
-        self.served.append(served)
+        self.served.append(served_model)
         self.usage += usage
-        self._record_call(params, response, usage, cost, None, latency)
+        self._record_call(params, response, usage, cost, None, latency, served)
         collect_sources(jsonable(list(response.content)), self.sources)
         return response
+
+    def _refused(
+        self,
+        params: dict[str, Any],
+        error: str,
+        with_schema: bool,
+        tools: list[dict[str, Any]],
+        started: float,
+        served: Served | None,
+    ) -> NoReturn:
+        """The API refused the request itself (HTTP 400, or invalid_request in a batch)."""
+        self._record_call(params, None, Usage(), Decimal(0), error, _ms(started), served)
+        if (
+            "citation" in error.lower()
+            and with_schema
+            and any(t.get("name") == "web_search" for t in tools)
+        ):
+            raise _SplitNeeded from None
+        raise _Stop("FAILED", f"API refused the request: {error}") from None
 
     def converse(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], with_schema: bool
@@ -916,14 +1030,15 @@ def start_run(
     agents: Sequence[str],
     *,
     now: datetime,
+    batch: bool = False,
 ) -> tuple[int, DataPack]:
     pack = build_pack(conn, isin, as_of)
     with conn.transaction():
         store_pack(conn, pack)
         row = conn.execute(
             "INSERT INTO council_runs (isin, as_of, pack_sha256, setup, agents, batch, started_at)"
-            " VALUES (%s, %s, %s, %s, %s, false, %s) RETURNING id",
-            (isin, as_of, pack.sha256, settings.council.setup, list(agents), now),
+            " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (isin, as_of, pack.sha256, settings.council.setup, list(agents), batch, now),
         ).fetchone()
     assert row is not None
     return int(row[0]), pack
@@ -931,7 +1046,7 @@ def start_run(
 
 def open_run(
     conn: psycopg.Connection[TupleRow],
-    api: MessagesAPI,
+    api: MessagesAPI | Transport,
     settings: Settings,
     isin: str,
     as_of: date,
@@ -940,7 +1055,8 @@ def open_run(
     now: Callable[[], datetime],
 ) -> RunContext:
     """Build and store the pack, write the run row, and set up the run's context."""
-    run_id, pack = start_run(conn, settings, isin, as_of, agents, now=now())
+    batch = as_transport(api).accepts_batch()
+    run_id, pack = start_run(conn, settings, isin, as_of, agents, now=now(), batch=batch)
     ir_row = conn.execute("SELECT ir_domain FROM securities WHERE isin = %s", (isin,)).fetchone()
     search, fetch = domains_for(settings, ir_row[0] if ir_row else None, pack)
     return RunContext(conn, settings, api, run_id, pack, pack.index(), search, fetch, now)
@@ -970,7 +1086,7 @@ def run_round(
 
 def run_council(
     conn: psycopg.Connection[TupleRow],
-    api: MessagesAPI,
+    api: MessagesAPI | Transport,
     settings: Settings,
     isin: str,
     as_of: date,

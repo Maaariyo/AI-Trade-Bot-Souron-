@@ -63,7 +63,8 @@ class PricingConfig(BaseModel):
     """Claude prices as of Nov 2026 (SPEC section 12). Batches cost 50% of these."""
 
     batch_discount: float = 0.5
-    cache_write_multiplier: float = 1.25
+    cache_write_multiplier: float = 1.25  # 5-minute cache entries
+    cache_write_1h_multiplier: float = 2.0  # 1-hour entries (the nightly batch rounds)
     web_search_usd: float = 0.01  # per search, not discounted in batches
     models: dict[str, ModelPrice] = {
         "claude-opus-5-5": ModelPrice(input=4.0, output=20.0, cache_read=0.20),
@@ -233,6 +234,36 @@ class KiteConfig(BaseModel):
     ]
 
 
+class NightlyConfig(BaseModel):
+    """The nightly pipeline (SPEC section 11, Phase 6). Times are IST."""
+
+    run_at: time = time(23, 15)  # after the last price-update attempt at 23:00
+    deadline: time = time(6, 0)  # batches not back by then finish on the standard API
+    top_n: int = Field(default=50, ge=0, le=500)
+    max_event_stocks: int = Field(default=20, ge=0, le=200)
+    max_stocks: int = Field(default=80, ge=1, le=500)
+    # A filing whose category or title matches one of these (ILIKE) within the lookback
+    # puts its stock on the list. Category labels come from the filings vendor.
+    event_patterns: list[str] = ["%result%", "%board meeting%", "%pledge%", "%auditor%", "%rating%"]
+    event_lookback_hours: int = Field(default=30, ge=1, le=24 * 7)
+    profile: str | None = None  # a saved Weights Studio profile; None = presets.yaml default
+    # Admission: stocks are admitted in priority order while the expected cost fits the
+    # daily and monthly room left. Expected cost per stock is the mean of recent completed
+    # batch runs once there are `measured_min_runs`, else this estimate (SPEC section 12,
+    # Standard setup on batch: $0.40, padded for Round 3 and retries).
+    est_usd_per_stock: float = Field(default=0.60, gt=0)
+    measured_min_runs: int = Field(default=10, ge=1)
+    admit_share: float = Field(default=0.9, gt=0, le=1)  # keep 10% for calls that run long
+    parallel_stocks: int = Field(default=40, ge=1, le=200)
+    # Batch gateway: submit when no new call has arrived for gather_s, or the oldest
+    # waiting call is max_gather_s old. Poll every poll_s.
+    gather_s: float = Field(default=3.0, gt=0)
+    max_gather_s: float = Field(default=30.0, gt=0)
+    poll_s: float = Field(default=60.0, gt=0)
+    max_batch_requests: int = Field(default=10_000, ge=1, le=100_000)
+    max_batch_bytes: int = Field(default=200_000_000, ge=1, le=256_000_000)
+
+
 class UpstoxConfig(BaseModel):
     """Upstox limits: 50/s, 500/min, 2,000 per 30 min. 1/s stays inside all three."""
 
@@ -249,6 +280,11 @@ class Settings(BaseSettings):
     )
 
     database_url: str = "postgresql://nivesh:nivesh@localhost:5432/nivesh"
+    # Migrations run as the owner; the services as APP_DB_USER, a member of nivesh_app
+    # that cannot UPDATE or DELETE audit rows. migrate creates it when the password is set.
+    migration_database_url: str | None = None
+    app_db_user: str = "nivesh_svc"
+    app_db_password: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
     kite_api_key: SecretStr | None = None
     kite_api_secret: SecretStr | None = None
@@ -263,6 +299,7 @@ class Settings(BaseSettings):
     budget: BudgetConfig = BudgetConfig()
     kite: KiteConfig = KiteConfig()
     upstox: UpstoxConfig = UpstoxConfig()
+    nightly: NightlyConfig = NightlyConfig()
     pricing: PricingConfig = PricingConfig()
     council: CouncilConfig = CouncilConfig()
     news_feeds: list[str] = []

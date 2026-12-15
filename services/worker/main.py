@@ -1,4 +1,11 @@
-"""APScheduler worker: heartbeat and the nightly price update. Full pipeline: Phase 6.
+"""APScheduler worker (SPEC section 9). All times IST.
+
+heartbeat     every minute
+prices        weekdays 18:30, retried hourly until 23:00
+nightly       weekdays 23:15: token check, ingest, screen, council list, batched council
+              (services/worker/nightly.py)
+queue         every minute: on-demand council runs on the standard API (queue.py)
+fundamentals  Saturdays 07:30 (Upstox)
 
 Run with: python -m services.worker.main
 """
@@ -11,17 +18,18 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 
 from services.config import get_settings
 from services.db import connect
-from services.factors.compute import run_screen
 from services.ingest.kite_auth import make_client
 from services.ingest.upstox import make_upstox_client
 from services.ingest.upstox_ingest import fundamentals_targets, ingest_upstox_fundamentals
 from services.money import ist_date
-from services.worker.locks import PRICES_LOCK, hold_lock
+from services.worker import nightly as nightly_job
+from services.worker import queue as queue_job
 from services.worker.prices_job import SCHEDULE_HOURS_MINUTES, run_prices
 from services.worker.runs import finish_run, start_run
 
 TIMEZONE = "Asia/Kolkata"
 HEARTBEAT_SECONDS = 60
+QUEUE_SECONDS = 60
 
 log = logging.getLogger(__name__)
 
@@ -57,24 +65,61 @@ def prices() -> None:
         log.exception("price job crashed")
 
 
-def screen() -> None:
-    """Nightly factor screen at 23:30 IST, after the last price-update attempt."""
+def nightly() -> None:
+    """The nightly pipeline. It records its own steps in nightly_runs and job_runs."""
     now = datetime.now(UTC)
+    settings = get_settings()
     try:
         with connect() as conn:
             conn.autocommit = True
-            with hold_lock(conn, PRICES_LOCK):  # never screen half-written prices
-                run_id = start_run(conn, "screen", at=now)
-            try:
-                with hold_lock(conn, PRICES_LOCK):
-                    run = run_screen(conn, ist_date(now))
-            except Exception as exc:
-                finish_run(conn, run_id, "failed", f"{type(exc).__name__}: {exc}")
-                raise
-            finish_run(conn, run_id, "succeeded", f"run {run.id}: {run.stocks} securities")
-        log.info("screen run %s done", run.id)
+            run_id = start_run(conn, "nightly", at=now)
+            result = nightly_job.run_nightly(
+                conn,
+                settings,
+                now=lambda: datetime.now(UTC),
+                hooks=nightly_job.default_hooks(settings),
+                api=nightly_job.api_client(settings),
+            )
+            status = {"succeeded": "succeeded", "partial": "succeeded", "skipped": "skipped"}
+            finish_run(
+                conn,
+                run_id,
+                status.get(result.status, "failed"),  # type: ignore[arg-type]
+                f"nightly run {result.id}: {result.status}; {result.detail or ''}",
+            )
+        log.info("nightly run %s: %s", result.id, result.status)
     except Exception:
-        log.exception("screen job crashed")
+        log.exception("nightly job crashed")
+
+
+def council_queue() -> None:
+    settings = get_settings()
+    try:
+        with connect() as conn:
+            conn.autocommit = True
+            done = queue_job.run_queue(
+                conn,
+                settings,
+                now=lambda: datetime.now(UTC),
+                api=nightly_job.api_client(settings),
+                connect_run=nightly_job.default_hooks(settings).connect_run,
+            )
+        for r in done:
+            log.info("queued run for %s: %s %s", r.isin, r.status, r.detail or "")
+    except Exception:
+        log.exception("queue job crashed")
+
+
+def recover() -> None:
+    """At startup: requests and nightly runs a dead worker left 'running'."""
+    try:
+        with connect() as conn:
+            conn.autocommit = True
+            requests, runs = queue_job.recover_stale(conn, now=datetime.now(UTC))
+        if requests or runs:
+            log.warning("marked %d requests and %d nightly runs as failed", requests, runs)
+    except psycopg.Error:
+        log.exception("startup recovery failed: database unavailable")
 
 
 def fundamentals() -> None:
@@ -128,13 +173,23 @@ def build_scheduler() -> BlockingScheduler:
             max_instances=1,
             coalesce=True,
         )
+    at = get_settings().nightly.run_at
     scheduler.add_job(
-        screen,
+        nightly,
         "cron",
         day_of_week="mon-fri",
-        hour=23,
-        minute=30,
-        id="screen-2330",
+        hour=at.hour,
+        minute=at.minute,
+        id="nightly",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+    scheduler.add_job(
+        council_queue,
+        "interval",
+        seconds=QUEUE_SECONDS,
+        id="queue",
         max_instances=1,
         coalesce=True,
     )
@@ -154,6 +209,7 @@ def build_scheduler() -> BlockingScheduler:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     heartbeat()
+    recover()
     log.info("worker started; heartbeat every %ss", HEARTBEAT_SECONDS)
     build_scheduler().start()
 

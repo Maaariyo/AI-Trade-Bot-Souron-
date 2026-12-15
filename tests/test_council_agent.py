@@ -679,13 +679,16 @@ def test_reservations_keep_concurrent_calls_inside_the_run_cap(db: Conn, market:
     s = settings(budget={"per_run_usd": 1.0})
     pack = build_pack(db, market[1], AS_OF)
     ctx = RunContext(db, s, Router({}), 0, pack, pack.index(), [], [], lambda: NOW)
-    ctx.reserve(Decimal("0.6"))  # call A in flight
+    a = ctx.reserve(Decimal("0.6"))  # call A in flight
     with pytest.raises(BudgetExceeded, match="per-run cap"):
         ctx.reserve(Decimal("0.6"))  # B would fit alone, but not next to A
     ctx.reserve(Decimal("0.4"))
     assert ctx.reserved_usd == Decimal("1.0")
-    ctx.settle(Decimal("0.6"), Decimal("0.05"))  # A came back far cheaper than its estimate
+    held = db.execute("SELECT count(*), sum(estimate_usd) FROM llm_holds").fetchone()
+    assert held == (2, Decimal("1.0"))  # other runs see both holds
+    ctx.settle(a, Decimal("0.05"))  # A came back far cheaper than its estimate
     assert (ctx.reserved_usd, ctx.spent_usd) == (Decimal("0.4"), Decimal("0.05"))
+    assert db.execute("SELECT count(*) FROM llm_holds").fetchone() == (1,)
     ctx.reserve(Decimal("0.5"))
     with pytest.raises(BudgetExceeded):
         ctx.reserve(Decimal("0.1"))  # 0.05 spent + 0.9 reserved + 0.1 > 1.0
@@ -717,7 +720,11 @@ def test_parallel_round_stops_agents_the_cap_cannot_cover(db: Conn, market: list
     assert "BUDGET" in statuses and "VALID" in statuses, statuses
     assert set(statuses) <= {"VALID", "BUDGET"}
     budget = [r for r in council.results if r.status == "BUDGET"]
-    assert all(r.cost_usd == 0 and "per-run cap" in r.errors[0] for r in budget)
+    # The first refusal stops the run: agents refused at their first call spent nothing;
+    # agents already mid-loop are stopped at their next call (CLAUDE.md rule 7).
+    assert all("per-run cap" in r.errors[0] for r in budget)
+    assert any(r.cost_usd == 0 and not r.errors[0].startswith("run stopped") for r in budget)
+    assert all(r.cost_usd == 0 or r.errors[0].startswith("run stopped") for r in budget)
     spent = db.execute(
         "SELECT coalesce(sum(cost_usd), 0) FROM llm_usage WHERE request_ref LIKE %s",
         (f"run{council.run_id}-%",),

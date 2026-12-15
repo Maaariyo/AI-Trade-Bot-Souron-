@@ -8,7 +8,12 @@ x-python: &python
     secrets: [extra_ca]
   env_file: .env
   environment:
-    DATABASE_URL: postgresql://${POSTGRES_USER:-nivesh}:${POSTGRES_PASSWORD:-nivesh}@db:5432/${POSTGRES_DB:-nivesh}
+    # Migrations run as the owner; the services run as a login role that is a member of
+    # nivesh_app, which has no UPDATE, DELETE or TRUNCATE on audit tables (CLAUDE.md rule 6).
+    MIGRATION_DATABASE_URL: postgresql://${POSTGRES_USER:-nivesh}:${POSTGRES_PASSWORD:-nivesh}@db:5432/${POSTGRES_DB:-nivesh}
+    APP_DB_USER: ${APP_DB_USER:-nivesh_svc}
+    APP_DB_PASSWORD: ${APP_DB_PASSWORD:-nivesh-svc-local-dev-only}
+    DATABASE_URL: postgresql://${APP_DB_USER:-nivesh_svc}:${APP_DB_PASSWORD:-nivesh-svc-local-dev-only}@db:5432/${POSTGRES_DB:-nivesh}
   volumes:
     - ./services:/app/services
     - ./db:/app/db
@@ -56,6 +61,8 @@ services:
       secrets: [extra_ca]
     environment:
       API_URL: http://api:8000
+      # The API as the browser sees it, for the Connect Kite link.
+      PUBLIC_API_URL: http://localhost:8000
     ports:
       - "127.0.0.1:3000:3000"
     volumes:

@@ -1,12 +1,21 @@
 """Token costs, the usage ledger, and the budget check (CLAUDE.md rule 7).
 
-Call `check_budget` before every LLM request, with a worst-case estimate.
+Call `check_budget` (or `reserve`) before every LLM request, with a worst-case estimate.
 It refuses when the kill switch is on, or when today's or this month's
 spend (IST calendar) plus the estimate would pass the caps.
+
+Caps and the kill switch. The .env values are the ceiling. /settings can set lower caps
+and turn the kill switch on (app_settings); the effective cap is the lower of the two and
+the switch is on if either says so.
+
+Holds. A call in flight is not billed yet, so its worst-case estimate is held in
+llm_holds until it is. `reserve` checks the caps and writes the hold under one advisory
+lock, so runs in other threads and processes see each other's in-flight spend: forty
+parallel council runs can't each pass the daily cap on their own.
 """
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import psycopg
@@ -16,6 +25,7 @@ from services.config import Settings
 from services.money import IST
 
 MILLION = Decimal(1_000_000)
+BUDGET_LOCK = 7_301_7007  # serialises check-and-hold across sessions
 
 
 class BudgetExceeded(RuntimeError):
@@ -31,6 +41,7 @@ class Usage:
     web_search_requests: int = 0
     web_fetch_requests: int = 0
     thinking_tokens: int = 0  # part of output_tokens; reported for measurement, not billed twice
+    cache_write_1h_tokens: int = 0  # part of cache_write_tokens, written with the 1-hour TTL
 
     @property
     def prompt_tokens(self) -> int:
@@ -50,9 +61,12 @@ def cost_usd(settings: Settings, model: str, usage: Usage, *, batch: bool) -> De
     )
     in_rate = Decimal(str(p.long_input if long_ctx and p.long_input else p.input))
     out_rate = Decimal(str(p.long_output if long_ctx and p.long_output else p.output))
+    write_1h = min(usage.cache_write_1h_tokens, usage.cache_write_tokens)
+    write_5m = usage.cache_write_tokens - write_1h
     total = (
         Decimal(usage.input_tokens) * in_rate
-        + Decimal(usage.cache_write_tokens) * in_rate * Decimal(str(pricing.cache_write_multiplier))
+        + Decimal(write_5m) * in_rate * Decimal(str(pricing.cache_write_multiplier))
+        + Decimal(write_1h) * in_rate * Decimal(str(pricing.cache_write_1h_multiplier))
         + Decimal(usage.cache_read_tokens) * Decimal(str(p.cache_read))
         + Decimal(usage.output_tokens) * out_rate
     ) / MILLION
@@ -73,12 +87,65 @@ def spend_since(conn: psycopg.Connection[TupleRow], since: datetime) -> Decimal:
     return Decimal(row[0]) if row else Decimal(0)
 
 
-def reserved_usd(conn: psycopg.Connection[TupleRow]) -> Decimal:
-    """Worst-case cost of submitted batch requests not yet collected (and so not billed)."""
+def reserved_usd(conn: psycopg.Connection[TupleRow], *, now: datetime | None = None) -> Decimal:
+    """Worst-case cost of work submitted but not billed: guidance batches not yet
+    collected, plus the holds of LLM calls in flight that have not expired."""
     row = conn.execute(
-        "SELECT coalesce(sum(estimate_usd), 0) FROM extraction_runs WHERE status = 'SUBMITTED'"
+        "SELECT (SELECT coalesce(sum(estimate_usd), 0) FROM extraction_runs "
+        "        WHERE status = 'SUBMITTED') "
+        "     + (SELECT coalesce(sum(estimate_usd), 0) FROM llm_holds "
+        "        WHERE expires_at > coalesce(%s, now()))",
+        (now,),
     ).fetchone()
     return Decimal(row[0]) if row else Decimal(0)
+
+
+@dataclass(frozen=True)
+class Caps:
+    per_run_usd: Decimal
+    per_day_usd: Decimal
+    per_month_usd: Decimal
+    kill_switch: bool
+    env_kill_switch: bool
+    db_kill_switch: bool
+
+
+def effective_caps(conn: psycopg.Connection[TupleRow], settings: Settings) -> Caps:
+    """The lower of each .env cap and its /settings override; the switch is on if either is."""
+    env = settings.budget
+    row = conn.execute(
+        "SELECT kill_switch, per_run_usd, per_day_usd, per_month_usd FROM app_settings"
+    ).fetchone()
+    db_kill, run_o, day_o, month_o = row if row else (False, None, None, None)
+
+    def lower(env_cap: float, override: Decimal | None) -> Decimal:
+        cap = Decimal(str(env_cap))
+        return min(cap, Decimal(override)) if override is not None else cap
+
+    return Caps(
+        per_run_usd=lower(env.per_run_usd, run_o),
+        per_day_usd=lower(env.per_day_usd, day_o),
+        per_month_usd=lower(env.per_month_usd, month_o),
+        kill_switch=settings.kill_switch or bool(db_kill),
+        env_kill_switch=settings.kill_switch,
+        db_kill_switch=bool(db_kill),
+    )
+
+
+@dataclass(frozen=True)
+class Spend:
+    today_usd: Decimal
+    month_usd: Decimal
+    reserved_usd: Decimal
+
+
+def spend(conn: psycopg.Connection[TupleRow], *, now: datetime) -> Spend:
+    today = now.astimezone(IST).date()
+    return Spend(
+        today_usd=spend_since(conn, _ist_start(today)),
+        month_usd=spend_since(conn, _ist_start(today.replace(day=1))),
+        reserved_usd=reserved_usd(conn, now=now),
+    )
 
 
 def check_budget(
@@ -90,31 +157,68 @@ def check_budget(
     run_spent_usd: Decimal = Decimal(0),
 ) -> None:
     """Refuse a call that would take its run over the per-run cap (`run_spent_usd` is
-    what the run has already spent), or pass the daily or monthly cap counting billed
-    spend plus the estimates of batches still in flight."""
-    if settings.kill_switch:
-        raise BudgetExceeded("kill switch is on; no LLM calls")
-    run_cap = Decimal(str(settings.budget.per_run_usd))
-    if run_spent_usd + estimate_usd > run_cap:
+    what the run has spent plus what it holds in flight), or pass the daily or monthly
+    cap counting billed spend plus every hold and uncollected batch."""
+    caps = effective_caps(conn, settings)
+    if caps.kill_switch:
+        where = ".env" if caps.env_kill_switch else "Settings"
+        raise BudgetExceeded(f"kill switch is on ({where}); no LLM calls")
+    if run_spent_usd + estimate_usd > caps.per_run_usd:
         raise BudgetExceeded(
-            f"per-run cap ${run_cap}: spent ${run_spent_usd:.4f}, "
+            f"per-run cap ${caps.per_run_usd}: spent ${run_spent_usd:.4f}, "
             f"this call could add ${estimate_usd:.4f}"
         )
-    today = now.astimezone(IST).date()
-    reserved = reserved_usd(conn)
-    day_spend = spend_since(conn, _ist_start(today)) + reserved
-    month_spend = spend_since(conn, _ist_start(today.replace(day=1))) + reserved
-    day_cap = Decimal(str(settings.budget.per_day_usd))
-    month_cap = Decimal(str(settings.budget.per_month_usd))
-    if day_spend + estimate_usd > day_cap:
+    s = spend(conn, now=now)
+    day_spend = s.today_usd + s.reserved_usd
+    month_spend = s.month_usd + s.reserved_usd
+    if day_spend + estimate_usd > caps.per_day_usd:
         raise BudgetExceeded(
-            f"daily cap ${day_cap}: spent ${day_spend:.4f}, this call could add ${estimate_usd:.4f}"
-        )
-    if month_spend + estimate_usd > month_cap:
-        raise BudgetExceeded(
-            f"monthly cap ${month_cap}: spent ${month_spend:.4f}, "
+            f"daily cap ${caps.per_day_usd}: spent ${day_spend:.4f}, "
             f"this call could add ${estimate_usd:.4f}"
         )
+    if month_spend + estimate_usd > caps.per_month_usd:
+        raise BudgetExceeded(
+            f"monthly cap ${caps.per_month_usd}: spent ${month_spend:.4f}, "
+            f"this call could add ${estimate_usd:.4f}"
+        )
+
+
+@dataclass(frozen=True)
+class Hold:
+    id: int
+    estimate_usd: Decimal
+
+
+def reserve(
+    conn: psycopg.Connection[TupleRow],
+    settings: Settings,
+    estimate_usd: Decimal,
+    *,
+    now: datetime,
+    ref: str,
+    ttl: timedelta,
+    run_spent_usd: Decimal = Decimal(0),
+) -> Hold:
+    """Check the caps and hold the estimate, atomically across sessions. Raises
+    BudgetExceeded. `conn` must be autocommit, so the hold is visible at once."""
+    if not conn.autocommit:
+        raise ValueError("reserve needs an autocommit connection")
+    conn.execute("SELECT pg_advisory_lock(%s)", (BUDGET_LOCK,))
+    try:
+        check_budget(conn, settings, estimate_usd, now=now, run_spent_usd=run_spent_usd)
+        row = conn.execute(
+            "INSERT INTO llm_holds (ref, estimate_usd, created_at, expires_at) "
+            "VALUES (%s, %s, %s, %s) RETURNING id",
+            (ref, estimate_usd, now, now + ttl),
+        ).fetchone()
+    finally:
+        conn.execute("SELECT pg_advisory_unlock(%s)", (BUDGET_LOCK,))
+    assert row is not None
+    return Hold(int(row[0]), estimate_usd)
+
+
+def release(conn: psycopg.Connection[TupleRow], hold: Hold) -> None:
+    conn.execute("DELETE FROM llm_holds WHERE id = %s", (hold.id,))
 
 
 def record_usage(

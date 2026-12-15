@@ -18,6 +18,8 @@ import {
 } from "@/lib/council";
 import { formatIndianNumber, formatIST } from "@/lib/format";
 
+import { CouncilActions } from "./council-actions";
+
 export function nameOf(view: CouncilView, agentId: string | null): string {
   if (agentId === null) return "unknown member";
   const agent = view.agents.find((a) => a.agent_id === agentId);
@@ -96,7 +98,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-export function VerdictCard({ view }: { view: CouncilView }) {
+export function VerdictCard({ view, watched }: { view: CouncilView; watched: boolean }) {
   const v = view.verdict;
   const t = actionTone(v.action);
   const d2 = v.round2_dispersion;
@@ -134,24 +136,7 @@ export function VerdictCard({ view }: { view: CouncilView }) {
         {v.weight_profile ? `profile “${v.weight_profile}”` : "presets.yaml defaults"}.
       </p>
       <ChairSummary view={view} />
-      <div className="flex gap-2">
-        <button
-          type="button"
-          disabled
-          title="Re-runs arrive with the Phase 6 queue; use make council for now"
-          className="rounded border border-line px-3 py-1 text-sm text-muted"
-        >
-          Re-run
-        </button>
-        <button
-          type="button"
-          disabled
-          title="The watchlist arrives in Phase 6"
-          className="rounded border border-line px-3 py-1 text-sm text-muted"
-        >
-          Watchlist
-        </button>
-      </div>
+      <CouncilActions isin={view.isin} watched={watched} />
     </section>
   );
 }

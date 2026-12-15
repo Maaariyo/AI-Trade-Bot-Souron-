@@ -12,7 +12,7 @@ TEST_DATABASE_URL ?= $(DATABASE_URL)
 
 .DEFAULT_GOAL := help
 .PHONY: help deps dev up down logs db-up migrate test test-py test-role test-web lint fmt \
-        ingest guidance screen council nightly
+        ingest guidance screen council nightly backtest track-record
 
 help: ## List the targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -85,3 +85,9 @@ council: .venv ## One council run: make council ISIN=INE000X01010 (or ARGS="pack
 
 nightly: .venv ## Full nightly pipeline on the Batches API: make nightly ARGS="--dry-run" (or --standard)
 	uv run python -m services.worker.nightly $(ARGS)
+
+backtest: .venv ## Factor backtest and the verdict card's analog: make backtest ARGS="--months 24"
+	uv run python -m services.backtest backtest $(ARGS)
+
+track-record: .venv ## Forward evaluation of the council against the factor screen
+	uv run python -m services.backtest track-record $(ARGS)

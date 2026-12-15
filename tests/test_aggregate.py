@@ -10,6 +10,7 @@ import pytest
 from services.council.aggregate import (
     AllocationParams,
     AnalystInput,
+    ablation_conviction,
     action_for,
     advocate_gap,
     aggregate,
@@ -267,3 +268,52 @@ def test_flip_points(c: float, k: float, flips: list[tuple[str, float, str]]) ->
         step = math.inf if f.direction == "up" else -math.inf
         probe = f.at if action_for(f.at, k) == f.action else math.nextafter(f.at, step)
         assert action_for(probe, k) == f.action != action_for(c, k)
+
+
+# --- Phase 7 ablations ------------------------------------------------------------------
+
+ADVOCATE_WEIGHTS = {"risk_on": 1.0, "capital_preserver": 1.0}
+
+
+def test_ablation_conviction_matches_aggregate_over_all_five() -> None:
+    full = aggregate(ISIN, AS_OF, example1(), WEIGHTS)
+    assert ablation_conviction(example1(), WEIGHTS) == full.conviction
+    assert r2(ablation_conviction(example1(), WEIGHTS)) == 28.71
+
+
+def test_ablation_conviction_drop_one_and_advocates_voting() -> None:
+    # Example 1 without News: (34.125 + 28 + 15 + 12) / (0.975 + 0.7 + 0.6 + 1.2).
+    dropped = [a for a in example1() if a.agent_id != "news_catalyst"]
+    assert r2(ablation_conviction(dropped, WEIGHTS)) == 25.65
+    # Advocates voting: + 0.6 x 70 and + 0.7 x -20 over sum(v) 3.975 + 0.6 + 0.7.
+    with_adv = [
+        *example1(),
+        AnalystInput("risk_on", 70, 0.60),
+        AnalystInput("capital_preserver", -20, 0.70),
+    ]
+    assert r2(ablation_conviction(with_adv, WEIGHTS | ADVOCATE_WEIGHTS)) == 26.94
+    # The verifier penalty applies the same way: f > 0.5 drops the member.
+    penalised = example1(management_governance={"false_share": 0.6})
+    assert r2(ablation_conviction(penalised, WEIGHTS)) == 36.80
+
+
+def test_ablation_conviction_needs_three_members() -> None:
+    two = example1()[:2]
+    assert ablation_conviction(two, WEIGHTS) is None
+    keep = ("deep_reasoner", "news_catalyst")
+    invalid = [
+        AnalystInput(a.agent_id, a.score, a.confidence, valid=a.agent_id in keep)
+        for a in example1()
+    ]
+    assert ablation_conviction(invalid, WEIGHTS) is None
+
+
+def test_ablation_conviction_rejects_bad_input() -> None:
+    with pytest.raises(ValueError, match="twice"):
+        ablation_conviction([*example1(), AnalystInput("news_catalyst", 1, 0.5)], WEIGHTS)
+    with pytest.raises(ValueError, match="no weight for risk_on"):
+        ablation_conviction([*example1(), AnalystInput("risk_on", 1, 0.5)], WEIGHTS)
+    with pytest.raises(ValueError, match="positive"):
+        ablation_conviction(example1(), WEIGHTS | {"news_catalyst": 0.0})
+    with pytest.raises(ValueError, match="outside"):
+        ablation_conviction([AnalystInput("risk_on", 101, 0.5)], ADVOCATE_WEIGHTS)

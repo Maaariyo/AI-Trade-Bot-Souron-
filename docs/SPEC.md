@@ -643,7 +643,7 @@ Read CLAUDE.md and docs/SPEC.md. Implement verifier.py (labels each key claim ve
   - the band edges C would have to cross (`aggregate.flip_points`, display only, unit-tested against `action_for`);
   - the first would-change-my-mind item of the three analysts with the largest v.
 - The header shows 1D and 1Y price changes on split-adjusted closes (no dividends), labelled as past moves.
-- The historical analog waits for the Phase 7 backtest. Re-run and Watchlist arrived in Phase 6.
+- The historical analog arrived with the Phase 7 backtest; Re-run and Watchlist arrived in Phase 6.
 - In publish mode the allocation row is hidden.
 
 ### Phase 6: Nightly pipeline, cost caps, audit
@@ -716,6 +716,59 @@ Read CLAUDE.md and docs/SPEC.md. Implement make nightly as APScheduler jobs: tok
 ```
 Read CLAUDE.md and docs/SPEC.md. Implement services/backtest for the factor engine: point in time, delisted stocks included where a licensed source exists (otherwise label the survivorship bias), total returns, costs included (brokerage + STT + 0.2% slippage per side), decile forward returns against the Nifty 500 TRI, and the historical-analog distribution for the verdict card. Implement forward evaluation per SPEC "Success test": monthly evaluation dates, one observation per (ISIN, date), next-open entry, 1-month primary and 3-month secondary horizons (Newey-West for overlapping windows). Report Spearman IC of C and of S on the same names, the paired t-statistic on their difference, the equal-weight basket comparisons, a Brier score for Q, pooled logistic calibration (per agent only after 300 outcomes), and ablations: council off, drop one agent, advocates voting. Build /track-record.
 ```
+
+**As built (15 Dec 2026).** Built and tested on the synthetic market with seeded verdicts. Phase 7 makes no LLM call. `/track-record` will show 0 of 24 dates until real verdicts exist and their first month has finished. The done-when holds: the page shows, per evaluation date and pooled, the IC of C beside the IC of S on the same names with the paired t; hit rate and excess return by action band; council off, drop one analyst, advocates voting (plus Round 1 only, from section 13); and the date count against 24. A browser check confirmed every section against a seeded database, with the API running as `nivesh_svc`.
+
+*Definitions the SPEC leaves open* (`services/backtest/forward.py`, `returns.py`)
+- **Evaluation date:** the first trading day of each month on the Nifty 500 TRI's calendar. The decision uses data up to the previous trading day's close.
+- **Entry and exit:** entry is at the evaluation date's open. The 1-month exit is the close of the trading day before the next evaluation date; the 3-month exit is the one before the evaluation date three months on. So 1-month windows never overlap.
+- **Latest valid verdict:**
+  - C is not null;
+  - `as_of` is on or before the decision close, and no more than 31 days before it;
+  - it was written before 09:15 IST on the evaluation date.
+
+  If the newest verdict is INSUFFICIENT EVIDENCE, the newest valid one still counts. A verdict counts on at most one evaluation date.
+- **S:** the latest stored screen on or before the decision day, at most 7 days old, ranked with `nightly.profile`'s weights (the screen that built the council list). An unranked stock has no S and is left out of the paired IC.
+- **When a date counts:** at least `min_names` (10) names have C, S and a finished 1-month outcome.
+- **Hit:** C, or an analyst's score, has the same sign as the excess return. HOLD and NO CONSENSUS make no directional call, so they have no hit rate and are left out of the Brier score. The Brier score is shown beside a constant forecast at the base rate.
+- **Calibration:**
+  - covers the 5 analysts' post-debate scores, at 1 month;
+  - the pooled logistic fit needs 30 outcomes;
+  - a per-analyst fit needs 300 outcomes for that analyst.
+
+  It is reported only. Feeding calibrated c into verdicts would change `aggregate.py`, and that is the owner's decision.
+- **Ablations:**
+  - council off is S alone;
+  - drop one and Round 1 only use `aggregate.ablation_conviction`, the same v and C rules with the 3-member minimum, which never sets an action;
+  - advocates voting adds both advocates with their own c, verifier f and presets.yaml weights.
+
+  Each variant is compared with the full council on the same names and dates. Readings appear only once there are 24 dates.
+- **Statistics:**
+  - Spearman IC, with tied values sharing their average rank;
+  - the ordinary paired t at 1 month;
+  - Newey-West at 3 months, with lag 2 (monthly 3-month windows overlap), Bartlett weights and an n/(n−1) factor, so lag 0 gives the ordinary t.
+- **Baskets:** equal weight, net of costs, monthly. Months with no BUY or ACCUMULATE call are left out of the council comparison and counted.
+- **Benchmark:** the TRI has closes only. For entry at the open, the entry day's move is taken from the Nifty 500 price index's open and close; without them, the window starts at the decision close.
+- **Costs** (`TRACK_RECORD__COSTS__*`, per side): brokerage 0% (Zerodha charges nothing on delivery; set yours), STT 0.1% and slippage 0.2%. Exchange, stamp, SEBI, GST and DP charges are not modelled.
+- **Total returns:** split-adjusted prices, with each dividend reinvested at its ex-date close and divided by later split factors. A corporate action reported by two sources counts once. A stock that stops trading is valued at its last close.
+
+*Factor backtest* (`services/backtest/factor.py`, `make backtest`, Saturdays 08:00 IST)
+- Covers the last 60 evaluation dates (`TRACK_RECORD__BACKTEST_MONTHS`).
+- Each month, `compute_screen` runs as of the decision day with point-in-time status and surveillance from `security_status_history`. Before that history starts, a stock counts as active with no surveillance.
+- Ranked stocks split into deciles of S (10 is best), held 1, 3 and 6 months.
+- **Pass bar:** the top decile beats the bottom in at least 60% of rolling 12-month windows of compounded 1-month net returns.
+- **The analog:** the card shows the 3- and 6-month excess-return distribution for the stock's decile: median, IQR and n.
+
+*Storage:* `backtest_runs` and `backtest_observations` (the newest 4 runs are kept), and `track_record_runs` and `track_record_observations` (the newest 30). These are derived tables, not audit tables: they can be recomputed from the audit trail, and pruning never touches it. The worker refreshes the track record daily at 07:30 IST.
+
+*Flags*
+- **Survivorship bias (D5):** there is no licensed delisted price history, so the backtest includes a delisted stock only where its prices were stored, and its returns are flattered. Every run says so, with the count.
+- **Not point in time:**
+  - industry, sector and bank/NBFC type are today's values;
+  - momentum uses price returns, not total returns (the Phase 2 flag).
+- **Runtime is unmeasured on the real universe.** It runs one full screen per month, and 60 screens over about 5,470 stocks could take tens of minutes. `--months` shortens it.
+- **History depth:** the backtest can only go as far back as the stored prices and TRI.
+- **Power:** as the Success test says, a realistic incremental IC needs about 33 dates for t = 2. Expect no verdict on the council before 24 dates, and possibly not then.
 
 ### Phase 8 (optional, gated): Order placement for personal use
 

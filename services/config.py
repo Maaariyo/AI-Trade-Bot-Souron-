@@ -264,6 +264,40 @@ class NightlyConfig(BaseModel):
     max_batch_bytes: int = Field(default=200_000_000, ge=1, le=256_000_000)
 
 
+class CostsConfig(BaseModel):
+    """Trading costs per side, in percent of trade value (SPEC Phase 7: brokerage + STT +
+    0.2% slippage). Exchange, stamp, SEBI, GST and DP charges are not modelled."""
+
+    brokerage_pct: float = Field(default=0.0, ge=0, le=5)  # Zerodha: nil on delivery. Set yours.
+    stt_pct: float = Field(default=0.1, ge=0, le=5)  # STT on equity delivery, buy and sell
+    slippage_pct: float = Field(default=0.2, ge=0, le=5)
+
+
+class TrackRecordConfig(BaseModel):
+    """Forward evaluation and the factor backtest (SPEC "Success test", Phase 7)."""
+
+    costs: CostsConfig = CostsConfig()
+    # A date counts toward the bar once this many names have C, S and a 1-month outcome.
+    min_names: int = Field(default=10, ge=3, le=500)
+    # The latest valid verdict counts on an evaluation date only if it is this recent, so a
+    # stock reviewed once does not reappear every month with the same C.
+    max_verdict_age_days: int = Field(default=31, ge=1, le=366)
+    screen_max_age_days: int = Field(default=7, ge=0, le=31)
+    date_bar: int = Field(default=24, ge=1)  # monthly dates for the primary test
+    interim_at: int = Field(default=12, ge=1)  # directional read only
+    calibration_min_per_agent: int = Field(default=300, ge=1)
+    calibration_min_pooled: int = Field(default=30, ge=10)
+    top_basket: int = Field(default=50, ge=1, le=500)  # the top-N factor basket
+    refresh_at: time = time(7, 30)  # IST, daily: after the nightly run, before the open
+    # Factor backtest: evaluation dates to go back, run weekly on Saturday morning.
+    backtest_months: int = Field(default=60, ge=2, le=240)
+    backtest_at: time = time(8, 0)
+    rolling_months: int = Field(default=12, ge=2, le=60)
+    rolling_pass_share: float = Field(default=0.6, gt=0, le=1)
+    # D5: no licensed delisted history, so every backtest carries a survivorship label.
+    delisted_history_licensed: bool = False
+
+
 class UpstoxConfig(BaseModel):
     """Upstox limits: 50/s, 500/min, 2,000 per 30 min. 1/s stays inside all three."""
 
@@ -300,6 +334,7 @@ class Settings(BaseSettings):
     kite: KiteConfig = KiteConfig()
     upstox: UpstoxConfig = UpstoxConfig()
     nightly: NightlyConfig = NightlyConfig()
+    track_record: TrackRecordConfig = TrackRecordConfig()
     pricing: PricingConfig = PricingConfig()
     council: CouncilConfig = CouncilConfig()
     news_feeds: list[str] = []

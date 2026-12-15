@@ -6,7 +6,7 @@ A personal research app for Indian equities. A factor screen ranks every NSE/BSE
 
 - Spec: [docs/SPEC.md](docs/SPEC.md). Read section 0 first: changes from v1 and the open decisions.
 - Rules for Claude Code: [CLAUDE.md](CLAUDE.md)
-- Build status: Phases 0–6 are built, plus the Upstox connector (free, no daily login). Real data loads with one token; see [docs/DATA.md](docs/DATA.md). The council has been tested against a fake API only; the first live run needs your `ANTHROPIC_API_KEY`. Phase 7 follows SPEC section 11.
+- Build status: Phases 0–7 are built, plus the Upstox connector (free, no daily login). Real data loads with one token; see [docs/DATA.md](docs/DATA.md). The council has been tested against a fake API only; the first live run needs your `ANTHROPIC_API_KEY`. Phase 8 (order placement) is gated: it needs 24 monthly dates with a positive incremental IC, and only the owner can change CLAUDE.md rule 1.
 - Vendors: [docs/VENDORS.md](docs/VENDORS.md) (decided: free options)
 - Management guidance (Phase 1b): [docs/GUIDANCE.md](docs/GUIDANCE.md)
 
@@ -27,7 +27,7 @@ This creates `.env` from `.env.example` if it is missing, then starts four servi
 | --- | --- | --- |
 | web | http://localhost:3000 | Next.js UI. The dashboard shows API, database and worker status |
 | api | http://localhost:8000/health | FastAPI |
-| worker | — | APScheduler: heartbeat, prices, the 23:15 IST nightly council, the re-run queue |
+| worker | — | APScheduler: heartbeat, prices, the 23:15 IST nightly council, the re-run queue, the 07:30 IST track record, the Saturday backtest |
 | db | localhost:5432 | Postgres 16 |
 
 Other commands (`make help` lists them all):
@@ -40,7 +40,7 @@ make up      # the stack in the background, waiting until healthy
 make down    # stop the stack; the database volume is kept
 ```
 
-`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs the full council (Round 1, the verifier, Rounds 2 and 3 when needed, the verdict and the Chair) and stores a verdict the Stock Council page at `/stock/<ISIN>` shows; it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="eval --yes"` runs the Phase 4 eval on 10 fixed stocks. `make council ARGS="pack --isin ..."` builds a stock's data pack for free. `make nightly` runs the nightly pipeline by hand (`ARGS=--dry-run` for a free look at the list); the worker runs it on weekdays at 23:15 IST. `/runs`, `/audit` and `/settings` (kill switch, caps, Connect Kite) are in the web app.
+`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs the full council (Round 1, the verifier, Rounds 2 and 3 when needed, the verdict and the Chair) and stores a verdict the Stock Council page at `/stock/<ISIN>` shows; it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="eval --yes"` runs the Phase 4 eval on 10 fixed stocks. `make council ARGS="pack --isin ..."` builds a stock's data pack for free. `make nightly` runs the nightly pipeline by hand (`ARGS=--dry-run` for a free look at the list); the worker runs it on weekdays at 23:15 IST. `make backtest` runs the factor backtest and `make track-record` the forward evaluation of the council against the factor screen; neither calls an LLM. `/runs`, `/audit`, `/track-record` and `/settings` (kill switch, caps, Connect Kite) are in the web app.
 
 ## Behind a TLS-intercepting proxy
 
@@ -49,14 +49,14 @@ If image builds fail with certificate errors, set `EXTRA_CA_CERT_FILE` in `.env`
 ## Layout
 
 ```
-apps/web/           Next.js UI (8 screens plus the Stock Council page; Track record arrives in Phase 7)
+apps/web/           Next.js UI (8 screens plus the Stock Council page)
 services/api/       FastAPI
 services/worker/    APScheduler jobs
 services/ingest/    data clients (Phase 1)
 services/mgmt_guidance/  guidance extraction (Phase 1b)
 services/factors/   factor engine (Phase 2)
 services/council/   agent council (Phases 3–5)
-services/backtest/  backtests and forward evaluation (Phase 7)
+services/backtest/  factor backtest, forward evaluation (track record), their statistics
 db/migrations/      plain SQL, applied in order by services/migrate.py
 tests/              pytest
 ```

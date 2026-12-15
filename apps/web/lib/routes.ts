@@ -45,7 +45,7 @@ export const SCREENS: readonly Screen[] = [
   {
     href: "/track-record",
     label: "Track record",
-    phase: "Phase 7",
+    phase: "Phase 7 (built)",
     summary:
       "Council IC against the factor screen on the same dates, by action band, with ablations.",
   },

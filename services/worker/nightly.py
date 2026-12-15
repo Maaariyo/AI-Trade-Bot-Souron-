@@ -48,8 +48,9 @@ from services.council.orchestrator import RunAborted, run_full
 from services.council.transport import StandardTransport, Transport
 from services.db import connect
 from services.factors.compute import latest_run, load_run
-from services.factors.definitions import Gates, load_definitions, load_presets
+from services.factors.definitions import load_definitions, load_presets
 from services.factors.engine import score_universe
+from services.factors.profiles import screen_profile
 from services.ingest.kite_auth import current_access_token
 from services.llm.costs import effective_caps, spend
 from services.money import IST, ist_date
@@ -144,18 +145,6 @@ def next_deadline(now: datetime, at: time) -> datetime:
     return candidate.astimezone(UTC)
 
 
-def _profile(conn: Conn, name: str | None) -> tuple[dict[str, float], Gates]:
-    presets = load_presets()
-    if name is None:
-        return presets.presets[presets.default], presets.gates
-    row = conn.execute(
-        "SELECT family_weights, gates FROM weight_profiles WHERE name = %s", (name,)
-    ).fetchone()
-    if row is None:
-        raise ValueError(f"no saved weight profile named {name!r} (nightly.profile)")
-    return {k: float(v) for k, v in row[0].items()}, Gates(**row[1])
-
-
 def top_of_screen(conn: Conn, settings: Settings, as_of: date) -> list[tuple[str, int]]:
     """(isin, rank) for the top N of the latest screen run on or before `as_of`."""
     n = settings.nightly.top_n
@@ -163,7 +152,7 @@ def top_of_screen(conn: Conn, settings: Settings, as_of: date) -> list[tuple[str
     if run is None or n == 0:
         return []
     stocks, values = load_run(conn, run.id)
-    weights, gates = _profile(conn, settings.nightly.profile)
+    weights, gates = screen_profile(conn, settings.nightly.profile)
     presets = load_presets()
     result = score_universe(
         stocks,

@@ -15,6 +15,7 @@ import {
   tableFeatures,
   useTable,
 } from "@tanstack/react-table";
+import Link from "next/link";
 import { useMemo, useState } from "react";
 
 import { FAMILY_LABEL, type ScoreRow, type ScoresOut } from "@/lib/scores";
@@ -55,9 +56,13 @@ const columns = helper.columns([
     sortFn: sortFn_alphanumeric,
     cell: (info) => (
       <div>
-        <div className="font-medium">
+        <Link
+          href={`/stock/${info.row.original.isin}`}
+          className="font-medium hover:underline"
+          title="Open the Stock Council page"
+        >
           {info.row.original.nse_symbol ?? info.row.original.isin}
-        </div>
+        </Link>
         <div className="text-xs text-muted">{info.row.original.name}</div>
       </div>
     ),

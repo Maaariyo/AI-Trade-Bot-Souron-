@@ -39,7 +39,7 @@ make up      # the stack in the background, waiting until healthy
 make down    # stop the stack; the database volume is kept
 ```
 
-`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs Round 1 of the council (all seven agents, in parallel); it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="eval --yes"` runs the Phase 4 eval on 10 fixed stocks. `make council ARGS="pack --isin ..."` builds a stock's data pack for free. `make nightly` is a stub until Phase 6.
+`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs the full council (Round 1, the verifier, Rounds 2 and 3 when needed, the verdict and the Chair) and stores a verdict the Stock Council page at `/stock/<ISIN>` shows; it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="eval --yes"` runs the Phase 4 eval on 10 fixed stocks. `make council ARGS="pack --isin ..."` builds a stock's data pack for free. `make nightly` is a stub until Phase 6.
 
 ## Behind a TLS-intercepting proxy
 
@@ -48,7 +48,7 @@ If image builds fail with certificate errors, set `EXTRA_CA_CERT_FILE` in `.env`
 ## Layout
 
 ```
-apps/web/           Next.js UI (8 screens, placeholders until their phase)
+apps/web/           Next.js UI (8 screens plus the Stock Council page; placeholders until their phase)
 services/api/       FastAPI
 services/worker/    APScheduler jobs
 services/ingest/    data clients (Phase 1)

@@ -40,6 +40,7 @@ from services.council.agent import (
     web_tools,
 )
 from services.council.datapack import build_pack
+from services.council.schemas import DISCLAIMER
 from services.council.tools import dcf
 from services.council.validator import Sources
 from services.factors.compute import run_screen
@@ -736,7 +737,9 @@ def test_council_prompts_share_the_rules_and_the_others_do_not() -> None:
     for other in ("verifier", "chair"):
         assert rules not in prompt_text(other)
     assert len({prompt_text(a).splitlines()[0] for a in COUNCIL}) == len(COUNCIL)
-    assert cli.DISCLAIMER in prompt_text("chair")
+    # the page shows the disclaimer under every verdict; the Chair must not add its own
+    assert DISCLAIMER not in prompt_text("chair")
+    assert "Don't add a disclaimer" in prompt_text("chair")
 
 
 @pytest.mark.integration

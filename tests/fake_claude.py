@@ -7,6 +7,7 @@ is safe to call from the Round 1 worker threads.
 
 import copy
 import json
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -107,7 +108,7 @@ def data(path: str) -> dict[str, str]:
     return {"type": "data", "field": path}
 
 
-HEADINGS = {prompt_text(a).splitlines()[0]: a for a in COUNCIL}
+HEADINGS = {prompt_text(a).splitlines()[0]: a for a in (*COUNCIL, "verifier", "chair")}
 PAT = "financials.annual.FY26.pat_cr"
 RATES: dict[str, Any] = {
     "cash_flow_field": PAT,
@@ -199,13 +200,16 @@ def deep_final(request: dict[str, Any]) -> dict[str, Any]:
     return msg([text(deep_opinion(implied, upside))], model=SONNET, thinking=5_000)
 
 
-SCORES = {a: s for a, s in zip(COUNCIL, (30, -20, -30, 0, 5, -5, 10), strict=True)}
+SCORES: dict[str, int] = {a: s for a, s in zip(COUNCIL, (30, -20, -30, 0, 5, -5, 10), strict=True)}
 
 
-def round1_scripts(first: Callable[[Step], Step] = lambda step: step) -> dict[str, list[Step]]:
-    """One script per agent. `first` wraps each agent's first step."""
+def round1_scripts(
+    first: Callable[[Step], Step] = lambda step: step, scores: Mapping[str, int] = SCORES
+) -> dict[str, list[Step]]:
+    """One script per agent. `first` wraps each agent's first step. The Deep Reasoner
+    always scores -30."""
     scripts: dict[str, list[Step]] = {
-        a: [first(msg([text(plain(SCORES[a]))], thinking=400))]
+        a: [first(msg([text(plain(scores[a]))], thinking=400))]
         for a in COUNCIL
         if a != "deep_reasoner"
     }
@@ -224,3 +228,127 @@ def round1_scripts(first: Callable[[Step], Step] = lambda step: step) -> dict[st
         deep_final,
     ]
     return scripts
+
+
+def claims_in(request: dict[str, Any]) -> list[dict[str, Any]]:
+    """The claims a verifier request asks about."""
+    content = request["messages"][0]["content"]
+    return list(json.loads(content[content.index("{") :])["claims"])
+
+
+def verifier_reply(rule: Callable[[dict[str, Any]], str] = lambda claim: "verified") -> Step:
+    """A verifier response that labels every claim it is sent by `rule(claim)`."""
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        labels = [
+            {"id": c["id"], "label": rule(c), "reason": f"{len(c['evidence'])} items checked"}
+            for c in claims_in(request)
+        ]
+        return msg([text(json.dumps({"labels": labels}))])
+
+    return reply
+
+
+# --- Debate rounds and the Chair ---------------------------------------------------------------
+
+
+def brief_of(request: dict[str, Any]) -> str:
+    """The task text of a council request (after the data pack block)."""
+    content = request["messages"][0]["content"]
+    return str(content[-1]["text"])
+
+
+def section(brief: str, title: str) -> Any:
+    """The JSON that follows a titled section of a debate brief, or None."""
+    for part in brief.split("\n\n"):
+        if part.startswith(title):
+            return json.loads(part[len(title) :])
+    return None
+
+
+def forced_targets(brief: str) -> list[str]:
+    m = re.search(r"strongest claims: ([A-F]\d)(?: and ([A-F]\d))?\.", brief)
+    return [t for t in m.groups() if t] if m else []
+
+
+def peer_with_score(brief: str, score: int) -> str:
+    """The label behind which this viewer sees the peer with this Round 1 score."""
+    peers = section(brief, "The other members' Round 1 outputs:")
+    return str(next(p["member"] for p in peers if p["score"] == score))
+
+
+_EVIDENCE = {"field": "data", "id": "calc", "url": "url"}
+
+
+def own_output(brief: str) -> dict[str, Any]:
+    return dict(section(brief, "Your Round 1 output:") or section(brief, "Your Round 2 output:"))
+
+
+def debate_reply(
+    score: int | None = None,
+    targets: Callable[[str], list[str]] = forced_targets,
+    reason: str = "Kept: no rebuttal changed the evidence I cite.",
+    model: str = HAIKU,
+) -> Step:
+    """A Round 2 or 3 reply: the agent's own previous output with a new (or the same)
+    score, plus rebuttals of `targets(brief)`, e.g. ["C1"]."""
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        brief = brief_of(request)
+        own = own_output(brief)
+        new = own["score"] if score is None else score
+        out: dict[str, Any] = {
+            "score": new,
+            "stance": stance_for(new),
+            "confidence": own["confidence"],
+            "horizon_months": own["horizon_months"],
+            "thesis": own["thesis"],
+            "key_points": [
+                {
+                    "claim": p["claim"],
+                    "direction": p["direction"],
+                    "evidence": [
+                        {"type": _EVIDENCE[k], k: v} for e in p["evidence"] for k, v in e.items()
+                    ],
+                }
+                for p in own["key_points"]
+            ],
+            "risks": own["risks"],
+            "would_change_my_mind": own["would_change_my_mind"],
+            "data_gaps": [],
+            "scenarios": own.get("scenarios"),
+            "rebuttals": [
+                {
+                    "target": t[0],
+                    "point": int(t[1:]),
+                    "rebuttal": "The cited scorecard does not establish this claim.",
+                    "evidence": [data("mgmt.guidance")],
+                }
+                for t in targets(brief)
+            ],
+            "score_change_reason": reason,
+        }
+        return msg([text(json.dumps(out))], model=model)
+
+    return reply
+
+
+def verdict_in(request: dict[str, Any]) -> dict[str, Any]:
+    content = request["messages"][0]["content"]
+    title = "The computed verdict (don't change it):\n"
+    return dict(json.loads(content[len(title) : content.index("\n\nThe agents'")]))
+
+
+def chair_reply(extra: str = "") -> Step:
+    """A Chair reply that quotes the computed action and conviction."""
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        v = verdict_in(request)
+        summary = f"The council's verdict is {v['action']}"
+        if v["conviction_C"] is not None:
+            summary += f", with conviction {v['conviction_C']} and consensus {v['consensus_K']}"
+        summary += f". The Deep Reasoner argued the price asks for too much growth.{extra}"
+        dissent = "The Risk-On Advocate sees more upside if growth holds."
+        return msg([text(json.dumps({"summary": summary, "dissent_note": dissent}))], model=SONNET)
+
+    return reply

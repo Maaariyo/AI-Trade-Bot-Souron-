@@ -150,7 +150,7 @@ make ingest ARGS="news"
 
 Only headlines and links are stored.
 
-## 8. Council (Phases 3–4)
+## 8. Council (Phases 3–5)
 
 The council reads only what is in the database. Load prices, fundamentals and guidance first, and run `make screen` for the as-of date: peers, industry aggregates and base rates in the pack all come from the screen.
 
@@ -159,11 +159,15 @@ make council ARGS="pack --isin INE002A01018"                  # free: pack hash,
 make council ARGS="pack --isin INE002A01018 --json"           # the whole pack
 make council ARGS="ir-domain --isin INE002A01018 --domain ir.example.com"   # add the IR site to the allowlist
 make council ARGS="probe-tools"                               # once: which web tool versions each model accepts
-make council ISIN=INE002A01018                                # one paid Round 1 run: all 7 agents in parallel
-make council ARGS="run --isin INE002A01018 --agent deep_reasoner"   # one agent only (repeat --agent to pick more)
+make council ISIN=INE002A01018                                # one paid full council: Rounds 1-3, verifier, verdict, Chair
+make council ARGS="run --isin INE002A01018 --max-round 1"     # Round 1, verifier and verdict only (cheaper)
+make council ARGS="run --isin INE002A01018 --profile mine"    # analyst weights from a saved Weights Studio profile
+make council ARGS="round1 --isin INE002A01018 --agent deep_reasoner"   # Round 1 for chosen agents, no verdict
 make council ARGS="eval"                                      # says what the eval runs and stops: no spend
 make council ARGS="eval --yes"                                # Phase 4 eval: 10 fixed stocks x 7 agents (paid)
 ```
+
+A full run stores one verdict row and prints each agent's score move, the verifier's counts, D after Round 2, the verdict, the Chair's summary and the cost. Open `/stock/<ISIN>` in the web app to see it; `?run=<id>` shows an earlier run. The full-run cost is not measured yet. Rounds 2 and 3 reuse the cached pack and add every peer's output to the prompt, and the verifier and the Chair add small Haiku and Sonnet calls; the first live run sets the real figure.
 
 The eval stocks are in `services/council/eval_stocks.yaml`, by NSE symbol. A symbol with no single ACTIVE security is reported, not guessed. The report goes to `docs/eval/round1-<as_of>.md`. It has per-agent tokens (thinking included), searches, cost, time and served model, a score matrix, and 20 sampled outputs to tick for the lens check. The eval stops after the first stock on which an agent hits a budget cap. On the Standard setup the v1 assumptions put Round 1 at about $0.30 a stock (roughly $0.14 for the Deep Reasoner, $0.14 of searches, a few cents of Haiku tokens), so about $3 for the 10 stocks. Heavy Deep Reasoner thinking could double that; the eval measures the real figure.
 

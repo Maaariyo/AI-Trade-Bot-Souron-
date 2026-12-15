@@ -68,7 +68,7 @@ export const SCREENS: readonly Screen[] = [
 export const STOCK_SCREEN: Screen = {
   href: "/stock/[isin]",
   label: "Stock Council",
-  phase: "Phase 5",
+  phase: "Phase 5 (built)",
   summary:
     "One stock: the verdict card, seven assessments, the debate and the evidence.",
 };

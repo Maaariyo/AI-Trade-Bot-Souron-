@@ -21,7 +21,14 @@ CRORE = 10_000_000 * 100  # paise
 
 
 def isin_for(i: int) -> str:
-    return f"INE{i:05d}A01{i % 10}"
+    """A synthetic ISIN with a valid ISO 6166 check digit, so the web ISIN guard accepts it."""
+    body = f"INE{i:05d}A01"
+    digits = "".join(str(int(c, 36)) for c in body)
+    total = 0
+    for n, ch in enumerate(reversed(digits)):
+        d = int(ch) * (2 if n % 2 == 0 else 1)
+        total += d - 9 if d > 9 else d
+    return body + str((10 - total % 10) % 10)
 
 
 def trading_days(end: date, n: int) -> list[date]:

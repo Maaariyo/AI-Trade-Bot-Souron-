@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-16 — Money-path fixes from an independent review
+
+An independent review of the code that spends money (budget caps, holds, the batch gateway, the agent loop, the queue) found five bugs. Each let real spend escape the caps or block re-runs. None had cost anything: there have been no live runs.
+
+1. **Unpriced served model** (`costs.priced_model`): a billed call answered by a model with no configured price raised KeyError. The call went unrecorded, its hold was released at $0, and the agent crashed. The same happened in `reconcile_orphans`. Now a dated snapshot ID is priced as its base model, then the requested model, then the dearest configured one, with a warning logged.
+2. **Timeouts** (`agent._send`): a timed-out or dropped standard call was booked at $0, though the API may have run and billed it once per SDK attempt. It is now booked at (1 + `COUNCIL__API_MAX_RETRIES`) × its estimate, in an `llm_usage` row whose purpose ends in `:unconfirmed`, so the caps count it. The council clients take their retry count from the same setting (default 2).
+3. **Closing the gateway with batches in flight** (`BatchGateway.close`): their calls were handed back without a batch hold, so whatever they billed afterwards was invisible to the caps until the next night. `close()` now holds each in-flight batch's estimate, as giving up on a batch already did.
+4. **Giving up on a batch whose bookkeeping failed** (`BatchGateway._hold_batch`): its hold came from its `council_batches` row, so with no row it held nothing and reconcile never found it. The row is now written from the calls' holds, and the hold placed.
+5. **Stuck 'running' re-runs** (`queue.run_queue`): a request whose run could not start, for example with no database connection, stayed 'running'. The one-open-request rule then refused every re-run of that stock until a worker restart three hours later. It is now marked failed at once, and on-demand requests running over 2 hours are cleared every minute; nightly ones are left alone.
+
+**Tests:** 9 new, one per fix plus the pricing and ledger helpers.
+
 ## 2026-12-16 — DNS-rebinding guard on the API and the web app
 
 - **The gap:** neither the API nor the web app has a login. Both listen on 127.0.0.1 only, which keeps the network out but not a web page in your own browser. With DNS rebinding, a page re-points its domain at 127.0.0.1 and then calls them as same-origin. Neither checked the Host header, so such a page could queue paid council runs (within the caps), turn off a kill switch set in Settings, and read the audit log.

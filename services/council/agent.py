@@ -66,7 +66,15 @@ from services.council.transport import (
 )
 from services.council.transport import MessagesAPI as MessagesAPI
 from services.council.validator import PackIndex, Sources, validate
-from services.llm.costs import BudgetExceeded, Hold, Usage, cost_usd, record_usage, release
+from services.llm.costs import (
+    BudgetExceeded,
+    Hold,
+    Usage,
+    cost_usd,
+    record_unconfirmed,
+    record_usage,
+    release,
+)
 from services.llm.costs import reserve as hold_budget
 
 AGENTS_DIR = Path(__file__).parent / "agents"
@@ -609,6 +617,26 @@ class _Agent:
                     self._refused(params, str(e), with_schema, tools, started, note)
                 self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started), note)
                 raise _Stop("FAILED", f"API error: {e}") from None
+            except anthropic.APIConnectionError as e:
+                # A timeout or a lost connection: the API may have run (and billed) the
+                # call, once per SDK attempt, and we got no usage back. Book the worst case
+                # so the caps count it; the hold is released against it below.
+                attempts = 1 + ctx.settings.council.api_max_retries
+                cost = estimate * attempts
+                record_unconfirmed(
+                    ctx.conn,
+                    purpose=f"council:{self.agent_id}",
+                    request_ref=ref,
+                    model_requested=self.model,
+                    cost=cost,
+                    batch=batch,
+                    at=ctx.now(),
+                )
+                self._record_call(
+                    params, None, Usage(), cost, f"{e} (booked unconfirmed)", _ms(started)
+                )
+                self.cost += cost
+                raise _Stop("FAILED", f"API connection error: {e}") from None
             except anthropic.APIError as e:
                 self._record_call(params, None, Usage(), Decimal(0), str(e), _ms(started))
                 raise _Stop("FAILED", f"API error: {e}") from None

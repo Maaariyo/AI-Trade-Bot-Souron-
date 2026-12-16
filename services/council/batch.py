@@ -220,8 +220,13 @@ class BatchGateway:
         if self._thread is not None:
             self._thread.join(timeout=30)
         with self._lock:
-            waiting = self._pending + [r for b in self._inflight.values() for r in b.reqs.values()]
-            self._pending = []
+            waiting, self._pending = self._pending, []
+        # Batches still in flight may yet bill: hold their estimates (as when giving up)
+        # before their calls are handed back and release their own holds.
+        for b in list(self._inflight.values()):
+            self._hold_batch(b)
+            waiting += list(b.reqs.values())
+        self._inflight.clear()
         for r in waiting:
             self._hand_back(r, "the batch gateway closed")
 
@@ -418,14 +423,46 @@ class BatchGateway:
         """Hand back what the batch hasn't delivered and stop polling it. It may still
         have billed, so hold its full estimate until `reconcile_orphans` settles it."""
         log.error("giving up on batch %s (%s); its calls go to the standard API", b.id, reason)
-        self._db(
-            "INSERT INTO llm_holds (ref, estimate_usd, batch_id, expires_at) "
-            "SELECT 'batch:' || id, estimate_usd, id, %s FROM council_batches WHERE id = %s",
-            (self.now() + BATCH_HOLD, b.id),
-        )
+        self._hold_batch(b)
         for r in b.reqs.values():
             self._hand_back(r, reason, b.id)
         del self._inflight[b.id]
+
+    def _hold_batch(self, b: _Batch) -> None:
+        """Hold a batch's full estimate under its id until `reconcile_orphans` records
+        what it billed and releases the hold. Called before its calls are handed back,
+        while their own holds still exist. If the batch's council_batches row is missing
+        (its bookkeeping failed at submit), the row is written now from those holds, so
+        reconcile can find it."""
+        if self.conn is None:
+            return
+        try:
+            row = self.conn.execute(
+                "SELECT estimate_usd FROM council_batches WHERE id = %s", (b.id,)
+            ).fetchone()
+            if row is None:
+                refs = [r.ref for r in b.reqs.values()]
+                est = self.conn.execute(
+                    "SELECT coalesce(sum(estimate_usd), 0) FROM llm_holds "
+                    "WHERE ref = ANY(%s) OR batch_id = %s",
+                    (refs, b.id),
+                ).fetchone()
+                estimate = est[0] if est else 0
+                self.conn.execute(
+                    "INSERT INTO council_batches (id, nightly_id, submitted_at, requests, "
+                    "estimate_usd, status, owner_seen_at) "
+                    "VALUES (%s, %s, %s, %s, %s, 'submitted', %s) ON CONFLICT (id) DO NOTHING",
+                    (b.id, self.nightly_id, b.submitted, len(b.reqs), estimate, b.submitted),
+                )
+            else:
+                estimate = row[0]
+            self.conn.execute(
+                "INSERT INTO llm_holds (ref, estimate_usd, batch_id, expires_at) "
+                "VALUES (%s, %s, %s, %s)",
+                (f"batch:{b.id}", estimate, b.id, self.now() + BATCH_HOLD),
+            )
+        except psycopg.Error:
+            log.exception("could not hold batch %s; its spend counts only once reconciled", b.id)
 
     def _hand_back(self, r: _Req, reason: str, batch_id: str | None = None) -> None:
         if not r.future.done():

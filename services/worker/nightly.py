@@ -602,7 +602,9 @@ def api_client(settings: Settings) -> MessagesWithBatches | None:
         return None
     import anthropic
 
-    client = anthropic.Anthropic(api_key=key.get_secret_value().strip())
+    client = anthropic.Anthropic(
+        api_key=key.get_secret_value().strip(), max_retries=settings.council.api_max_retries
+    )
     return cast(MessagesWithBatches, client.beta.messages)
 
 

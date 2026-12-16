@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 
 Conn = psycopg.Connection[TupleRow]
 STALE_REQUEST = timedelta(hours=3)
+STALE_ON_DEMAND = timedelta(hours=2)
 STALE_NIGHTLY = timedelta(hours=12)
 
 
@@ -81,6 +82,7 @@ def run_queue(
     limit: int = 3,
 ) -> list[StockResult]:
     """Run up to `limit` queued requests, one after another."""
+    recover_stale_on_demand(conn, now=now())
     waiting = conn.execute(
         "SELECT count(*) FROM council_requests WHERE status = 'queued' AND source <> 'nightly'"
     ).fetchone()
@@ -102,17 +104,43 @@ def run_queue(
         if claimed is None:
             break
         request_id, isin = claimed
-        out.append(
-            run_request(
-                connect_run, settings, transport, request_id, isin, ist_date(now()), now=now
+        try:
+            out.append(
+                run_request(
+                    connect_run, settings, transport, request_id, isin, ist_date(now()), now=now
+                )
             )
-        )
+        except Exception as exc:
+            # run_request records every failure of the run itself; this is a failure to
+            # start it (e.g. no connection). Mark it failed now, or the row stays 'running'
+            # and the one-open-request-per-stock rule refuses every re-run of the stock.
+            log.exception("council request %s could not start", request_id)
+            detail = f"could not start: {type(exc).__name__}: {exc}"[:2000]
+            conn.execute(
+                "UPDATE council_requests SET status = 'failed', finished_at = %s, detail = %s "
+                "WHERE id = %s AND status = 'running'",
+                (now(), detail, request_id),
+            )
+            out.append(StockResult(request_id, isin, "failed", detail=detail))
     if out:
         try:
             verdict_alerts(conn, ist_date(now()))
         except psycopg.Error:
             log.exception("verdict alerts after the queue failed")
     return out
+
+
+def recover_stale_on_demand(conn: Conn, *, now: datetime) -> int:
+    """On-demand requests 'running' for over STALE_ON_DEMAND, checked every minute with
+    the queue (not only at startup). An on-demand run is one council on the standard API,
+    far shorter than this, so such a row's process is gone. Nightly requests are left
+    alone: they legitimately run until the 06:00 IST deadline."""
+    return conn.execute(
+        "UPDATE council_requests SET status = 'failed', finished_at = %s, "
+        "detail = 'stopped: running for over 2 hours with no result' "
+        "WHERE status = 'running' AND source <> 'nightly' AND started_at < %s",
+        (now, now - STALE_ON_DEMAND),
+    ).rowcount
 
 
 def recover_stale(conn: Conn, *, now: datetime) -> tuple[int, int]:

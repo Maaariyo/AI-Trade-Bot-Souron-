@@ -63,6 +63,8 @@ services:
       API_URL: http://api:8000
       # The API as the browser sees it, for the Connect Kite link.
       PUBLIC_API_URL: http://localhost:8000
+      # Host names the web app answers to (DNS-rebinding guard, apps/web/lib/hosts.ts).
+      WEB_ALLOWED_HOSTS: ${WEB_ALLOWED_HOSTS:-localhost,127.0.0.1,[::1]}
     ports:
       - "127.0.0.1:3000:3000"
     volumes:

@@ -13,6 +13,8 @@ from services.config import Settings
 from services.db import connect
 from tests.fakes import FakeKite
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 NOW = datetime(2026, 11, 18, 3, 0, tzinfo=UTC)
 
@@ -24,7 +26,7 @@ def client(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Iterat
     monkeypatch.setattr(kite_api, "get_settings", lambda: settings)
     app.dependency_overrides[kite_api.kite_client_factory] = lambda: lambda s: FakeKite()
     app.dependency_overrides[kite_api.utcnow] = lambda: NOW
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
     app.dependency_overrides.clear()
 
 

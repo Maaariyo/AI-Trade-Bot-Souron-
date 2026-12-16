@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-16 — DNS-rebinding guard on the API and the web app
+
+- **The gap:** neither the API nor the web app has a login. Both listen on 127.0.0.1 only, which keeps the network out but not a web page in your own browser. With DNS rebinding, a page re-points its domain at 127.0.0.1 and then calls them as same-origin. Neither checked the Host header, so such a page could queue paid council runs (within the caps), turn off a kill switch set in Settings, and read the audit log.
+- **The fix:**
+  - The API refuses any Host but `localhost`, `127.0.0.1`, `[::1]` and `api` (its compose name), with 400. This uses Starlette's `TrustedHostMiddleware` and `API_ALLOWED_HOSTS`.
+  - The web app refuses any other Host with 403 in `proxy.ts`, before every route, static files and server actions included (`WEB_ALLOWED_HOSTS`).
+  - A browser check against a production build: local names 200; `evil.example` 403 for pages, static files and server-action POSTs.
+- **Tests:** 5 pytest and 3 vitest. The API test clients now address `http://localhost`.
+
 ## 2026-12-16 — Haiku 5.5 token estimates, and a free calibration command
 
 - **Pricing checked:** every configured price matches Anthropic's model notes (Opus 5.5, Sonnet 5.5, Haiku 5.5 short and long context, cache writes at 1.25× and 2×, the 50% batch discount). No change.

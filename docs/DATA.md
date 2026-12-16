@@ -190,7 +190,7 @@ Re-runs: the Re-run button on `/stock/<ISIN>` or the form on `/runs` queues one 
 
 Database roles. Compose migrates as the Postgres owner and runs the api and worker as `nivesh_svc` (`APP_DB_USER`, `APP_DB_PASSWORD`), a member of `nivesh_app`, which can't UPDATE, DELETE or TRUNCATE audit rows. Change `APP_DB_PASSWORD` on any machine but your laptop. Tools you run on the host use `DATABASE_URL` from `.env` (the owner) and run `make migrate` first.
 
-Kite as the price source (`PRICE_SOURCE=kite`): log in from `/settings` each trading day before 23:00 IST, or the night is skipped with an alert. Set `PUBLIC_API_URL` for the web container if the API isn't at http://localhost:8000 in your browser.
+Kite as the price source (`PRICE_SOURCE=kite`): log in from `/settings` each trading day before 23:00 IST, or the night is skipped with an alert. Set `PUBLIC_API_URL` for the web container if the API isn't at http://localhost:8000 in your browser. The API and the web app answer only to `localhost`, `127.0.0.1` and `[::1]` (and the API to `api`, its compose name). That stops a web page you visit from reaching them by DNS rebinding. If you open them by another name, add it to `API_ALLOWED_HOSTS` and `WEB_ALLOWED_HOSTS`; any other host gets 400 or 403.
 
 ## 10. Track record and factor backtest (Phase 7)
 

@@ -27,6 +27,8 @@ from tests.synthetic import AS_OF, seed_market
 from tests.test_nightly import NOW, go, hooks
 from tests.test_nightly import settings as nightly_settings
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 
 
@@ -54,7 +56,7 @@ def client(
     monkeypatch.setattr(settings_api, "utcnow", lambda: NOW)
     app.dependency_overrides[get_settings] = lambda: s
     app.dependency_overrides[settings_api.utcnow] = lambda: NOW
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
     app.dependency_overrides.clear()
 
 

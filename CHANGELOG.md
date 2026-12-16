@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-15 — Fix: a verdict counted on two evaluation dates; measured run times
+
+- **Bug, forward evaluation:** a verdict made on one month's decision day was still under 31 days old at the next and counted again. It repeated the same C on two dates, which inflated the sample and overstated the IC t-statistics of the primary test. On a full-size run, 840 verdicts made 1,251 observations. Now a verdict counts only if it was issued after the previous evaluation's decision close, so 840 verdicts make 840 observations. There is a regression test, and `make bench` asserts it on every run.
+- **Root cause:** the end-to-end test re-ran every stock every month, so the latest verdict was always fresh and the overlap never showed. My Phase 7 note that "a verdict counts on at most one evaluation date" was wrong until this fix.
+- **`make bench`** (`scripts/bench_scale.py`): builds a throwaway schema with a full-size synthetic universe (5,470 stocks, 2,600 past the gates, 70 verdicts a month). It times the screen, backtest, track record, analog and dashboard queries, then drops the schema.
+  - Measured here: screen 10 s, 12-month backtest 2 minutes (peak 0.75 GB), track record 4.5 s, analog 0.3 s, dashboard queries under 5 ms.
+  - The 60-month Saturday backtest should take about 10–20 minutes. This replaces the "runtime unmeasured" flag.
+
 ## 2026-12-15 — Dashboard panels and verdict alerts
 
 The last screen the spec lists that wasn't built (section 8). No LLM calls.

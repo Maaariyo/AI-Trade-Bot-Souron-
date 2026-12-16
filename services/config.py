@@ -279,8 +279,8 @@ class TrackRecordConfig(BaseModel):
     costs: CostsConfig = CostsConfig()
     # A date counts toward the bar once this many names have C, S and a 1-month outcome.
     min_names: int = Field(default=10, ge=3, le=500)
-    # The latest valid verdict counts on an evaluation date only if it is this recent, so a
-    # stock reviewed once does not reappear every month with the same C.
+    # A verdict counts on an evaluation date only if it was issued since the previous
+    # evaluation's decision close and is at most this old, so each verdict counts once.
     max_verdict_age_days: int = Field(default=31, ge=1, le=366)
     screen_max_age_days: int = Field(default=7, ge=0, le=31)
     date_bar: int = Field(default=24, ge=1)  # monthly dates for the primary test

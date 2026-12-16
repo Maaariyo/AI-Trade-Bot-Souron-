@@ -2,11 +2,12 @@
 
 The unit is one (ISIN, evaluation date). On each evaluation date (the first trading day
 of a month, decision D3) the observation is the stock's latest valid verdict as of the
-previous close: C is not null, the verdict's as_of is on or before that close and within
-`max_verdict_age_days`, and it was written before the evaluation date's 09:15 IST open.
-Re-running a stock within the month adds no observation. S is the factor composite from
-the latest screen on or before the same close, ranked with nightly.profile's weights (the
-screen that built the council list).
+previous close: C is not null, the verdict's as_of is after the previous evaluation's
+decision close and on or before this one (and within `max_verdict_age_days`), and it was
+written before the evaluation date's 09:15 IST open. So a verdict counts on at most one
+evaluation date, and re-running a stock within the month adds no observation. S is the
+factor composite from the latest screen on or before the same close, ranked with
+nightly.profile's weights (the screen that built the council list).
 
 Outcomes (services/backtest/returns.py): buy at the evaluation date's open, sell at the
 close before the next evaluation date (1 month, the primary horizon) or the one 3 months
@@ -217,11 +218,23 @@ def variant_scores(
 
 
 def verdicts_for(
-    conn: Conn, eval_date: date, decision_day: date, max_age_days: int
+    conn: Conn,
+    eval_date: date,
+    decision_day: date,
+    max_age_days: int,
+    previous_decision: date | None = None,
 ) -> list[tuple[Any, ...]]:
-    """The latest valid verdict per stock as of the decision close, written before the
-    evaluation date's open."""
+    """The latest valid verdict per stock issued since the previous evaluation's decision
+    close, as of this decision close, and written before the evaluation date's open.
+
+    Without the previous-decision bound, a verdict made on one decision day would still be
+    under `max_age_days` old at the next and count twice, repeating the same C on two
+    dates and overstating the t-statistics.
+    """
     cutoff = datetime.combine(eval_date, MARKET_OPEN, tzinfo=IST)
+    lower = decision_day - timedelta(days=max_age_days)
+    if previous_decision is not None:
+        lower = max(lower, previous_decision)
     return conn.execute(
         """
         SELECT DISTINCT ON (isin) id, run_id, isin, as_of, action, conviction, confidence,
@@ -230,7 +243,7 @@ def verdicts_for(
         WHERE conviction IS NOT NULL AND as_of <= %s AND as_of > %s AND at < %s
         ORDER BY isin, as_of DESC, at DESC, id DESC
         """,
-        (decision_day, decision_day - timedelta(days=max_age_days), cutoff),
+        (decision_day, lower, cutoff),
     ).fetchall()
 
 
@@ -645,12 +658,14 @@ def evaluate(
         raise ValueError("no Nifty 500 TRI loaded: run make ingest before the track record")
     if first_verdict is None:
         return [], [], days[-1], approximate
-    evals = [(e, d) for e, d in evaluation_dates(days) if d >= first_verdict]
+    all_evals = evaluation_dates(days)
+    previous = {e: all_evals[i - 1][1] for i, (e, _) in enumerate(all_evals) if i > 0}
+    evals = [(e, d) for e, d in all_evals if d >= first_verdict]
     obs: list[Observation] = []
     tops: dict[date, list[str]] = {}
     weight_cache: dict[str | None, dict[str, float]] = {}
     for e, d in evals:
-        rows = verdicts_for(conn, e, d, cfg.max_verdict_age_days)
+        rows = verdicts_for(conn, e, d, cfg.max_verdict_age_days, previous.get(e))
         screen = screen_on(conn, settings, d)
         if screen is not None:
             tops[e] = screen.top

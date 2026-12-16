@@ -12,7 +12,7 @@ TEST_DATABASE_URL ?= $(DATABASE_URL)
 
 .DEFAULT_GOAL := help
 .PHONY: help deps dev up down logs db-up migrate test test-py test-role test-web lint fmt \
-        ingest guidance screen council nightly backtest track-record
+        ingest guidance screen council nightly backtest track-record bench
 
 help: ## List the targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -91,3 +91,6 @@ backtest: .venv ## Factor backtest and the verdict card's analog: make backtest 
 
 track-record: .venv ## Forward evaluation of the council against the factor screen
 	uv run python -m services.backtest track-record $(ARGS)
+
+bench: db-up .venv ## Time the screen, backtest and track record on a full-size synthetic universe (throwaway schema)
+	uv run python scripts/bench_scale.py --url '$(DATABASE_URL)' $(ARGS)

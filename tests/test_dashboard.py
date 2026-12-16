@@ -31,6 +31,8 @@ from services.db import connect
 from services.worker import nightly
 from tests.synthetic import isin_for
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 D1, D2 = date(2026, 11, 17), date(2026, 11, 18)
 _n = count(1)
@@ -187,7 +189,7 @@ def test_nightly_never_fails_on_verdict_alerts(monkeypatch: pytest.MonkeyPatch) 
 def client(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Iterator[TestClient]:
     monkeypatch.setattr(dashboard_api, "connect", lambda url=None, **kw: connect(schema_url, **kw))
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None)
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
     app.dependency_overrides.clear()
 
 

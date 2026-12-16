@@ -341,6 +341,10 @@ class Settings(BaseSettings):
     price_source: Literal["upstox", "kite"] = "upstox"
     mode: Literal["personal", "publish"] = "personal"
     kill_switch: bool = False
+    # Host names the API answers to. Anything else gets 400, which stops DNS-rebinding
+    # pages in your browser from calling the API. "api" is the compose service name the
+    # web container uses. Add a name here if you reach the API by another one.
+    api_allowed_hosts: list[str] = ["localhost", "127.0.0.1", "[::1]", "api"]
 
     models: ModelConfig = ModelConfig()
     effort: EffortConfig = EffortConfig()

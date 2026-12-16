@@ -13,6 +13,8 @@ from services.factors.compute import run_screen
 from services.factors.definitions import load_presets
 from tests.synthetic import AS_OF, seed_market
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 PRESETS = load_presets()
 GATES = {
@@ -29,7 +31,7 @@ def client(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Iterat
     monkeypatch.setattr(scores_api, "connect", lambda **kw: connect(schema_url, **kw))
     scores_api._run_data.cache_clear()
     scores_api._ranked.cache_clear()
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
     scores_api._run_data.cache_clear()
     scores_api._ranked.cache_clear()
 

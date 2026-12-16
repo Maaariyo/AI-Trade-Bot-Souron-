@@ -706,7 +706,7 @@ Read CLAUDE.md and docs/SPEC.md. Implement make nightly as APScheduler jobs: tok
 *Known limits*
 - **Wall-clock time:** one stock's council is about 8 sequential turns (Round 1 tool turns, the verifier, Round 2, Round 3, the Chair), so the night takes about 8 batch turnarounds. Fast batches finish well before 06:00; slow ones push the later rounds onto the standard API at twice the price.
 - **Crashes:** a crash loses the in-flight conversations; only their spend is recovered.
-- **No login on the API:** compose binds it to 127.0.0.1, and it must not be exposed.
+- **No login on the API:** compose binds it to 127.0.0.1, and it must not be exposed. Since 16 Dec 2026, the API and the web app also refuse any Host header but a local name (`API_ALLOWED_HOSTS`, `WEB_ALLOWED_HOSTS`). This blocks DNS rebinding, where a page you visit re-points its own domain at 127.0.0.1 to queue paid runs or turn off the kill switch.
 - **Dashboard panels** (built after Phase 7, `services/dashboard.py`):
   - Nifty 50 and Nifty 500 with 1-day, 1-month and 1-year price-index moves.
   - A sector heatmap of the sector indices' day move: blue up, red down, gray when flat. Three validated steps each way, and every tile prints its move.

@@ -21,6 +21,8 @@ from services.money import IST
 from tests.synthetic import AS_OF, seed_market
 from tests.test_backtest_forward import DECISIONS, seed_verdict
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 NOW = datetime(2026, 11, 21, 2, 0, tzinfo=UTC)
 SETTINGS = Settings(_env_file=None, track_record={"min_names": 4})
@@ -30,7 +32,7 @@ SETTINGS = Settings(_env_file=None, track_record={"min_names": 4})
 def client(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Iterator[TestClient]:
     monkeypatch.setattr(tr_api, "connect", lambda url=None, **kw: connect(schema_url, **kw))
     app.dependency_overrides[get_settings] = lambda: SETTINGS
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
     app.dependency_overrides.clear()
 
 

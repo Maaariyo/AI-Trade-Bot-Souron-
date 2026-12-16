@@ -20,6 +20,8 @@ from tests.fake_claude import Router
 from tests.synthetic import AS_OF, seed_market
 from tests.test_council_debate import scripts_for, settings, split_scripts
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
 WEB = Path(__file__).parents[1] / "apps" / "web"
@@ -35,7 +37,7 @@ def market(db: Conn) -> list[str]:
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Iterator[TestClient]:
     monkeypatch.setattr(council_api, "connect", lambda **kw: connect(schema_url, **kw))
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
 
 
 def council(db: Conn, isin: str, scripts: dict[str, Any]) -> int:

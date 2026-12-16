@@ -16,6 +16,8 @@ from services.mgmt_guidance.extract import collect, submit
 from services.mgmt_guidance.review import ReviewError, add_manual, review_stats, usable_guidance
 from tests.test_guidance import GOOD, PARAPHRASED, SETTINGS, FakeBatches, _load_doc, _message
 
+LOCAL = "http://localhost"  # the API answers only to local host names
+
 Conn = psycopg.Connection[TupleRow]
 NOW = datetime(2026, 11, 25, 6, 0, tzinfo=UTC)
 
@@ -37,7 +39,7 @@ def _extract(db: Conn) -> int:
 def client(monkeypatch: pytest.MonkeyPatch, schema_url: str, db: Conn) -> Iterator[TestClient]:
     monkeypatch.setattr(guidance_api, "connect", lambda **kw: connect(schema_url, **kw))
     app.dependency_overrides[guidance_api.utcnow] = lambda: NOW
-    yield TestClient(app)
+    yield TestClient(app, base_url=LOCAL)
     app.dependency_overrides.clear()
 
 

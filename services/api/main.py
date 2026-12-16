@@ -8,6 +8,7 @@ from typing import Literal
 import psycopg
 from fastapi import FastAPI
 from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from services.api.audit import router as audit_router
 from services.api.council import router as council_router
@@ -24,6 +25,9 @@ from services.db import connect
 from services.llm.costs import effective_caps
 
 app = FastAPI(title="NiveshCouncil API", version="0.1.0")
+# The API has no login and listens on 127.0.0.1 only. The Host check stops a web page you
+# visit from reaching it through DNS rebinding (its own domain re-pointed at 127.0.0.1).
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=get_settings().api_allowed_hosts)
 app.include_router(kite_router)
 app.include_router(guidance_router)
 app.include_router(scores_router)

@@ -7,6 +7,7 @@ the stop-reason loop, the validator retry, the split-mode fallback, the budget a
 Haiku-size guards, and that every step lands in the append-only audit tables.
 """
 
+import argparse
 import base64
 import hashlib
 import json
@@ -468,6 +469,30 @@ def test_haiku_prompt_ceiling(db: Conn, market: list[str]) -> None:
 
 
 @pytest.mark.integration
+def test_haiku_estimates_use_its_own_tokenizer_ratio(db: Conn, market: list[str]) -> None:
+    """Haiku 5.5 counts about 30% more tokens than the 3-chars-per-token rule assumed, so
+    a prompt the old estimate let through is refused before it is sent."""
+    tiny = settings(council={"prompt_token_ceiling": {HAIKU: 1}})
+    council, _ = run(db, market[1], [], tiny)
+    estimated = int(council.results[0].errors[0].split("reach ")[1].split(" ")[0])
+    # The same prompt at the old 3 chars per token, for comparison.
+    old = settings(council={"prompt_token_ceiling": {HAIKU: 1}}, tokens={"by_model": {}})
+    council, _ = run(db, market[1], [], old)
+    at_three = int(council.results[0].errors[0].split("reach ")[1].split(" ")[0])
+    # Text scales by 3 / 2.3; the fixed per-search allowance does not.
+    assert estimated > at_three
+    between = settings(council={"prompt_token_ceiling": {HAIKU: (estimated + at_three) // 2}})
+    council, api = run(db, market[1], [], between)
+    assert council.results[0].status == "FAILED" and api.requests == []
+    let_through = settings(
+        council={"prompt_token_ceiling": {HAIKU: (estimated + at_three) // 2}},
+        tokens={"by_model": {}},
+    )
+    council, api = run(db, market[1], [msg([text(PLAIN_VALID)])], let_through)
+    assert len(api.requests) == 1  # the old ratio would have sent it
+
+
+@pytest.mark.integration
 def test_call_cap_per_agent(db: Conn, market: list[str]) -> None:
     s = settings(council={"max_calls_per_agent": 2})
     loop = [
@@ -874,6 +899,24 @@ class _Count:
         return type("R", (), {"input_tokens": 42})()
 
 
+class _Tokens:
+    def count_tokens(self, **kwargs: Any) -> Any:
+        text = kwargs["messages"][0]["content"]
+        per = 2.0 if kwargs["model"] == HAIKU else 3.5  # Haiku's tokenizer is denser
+        return type("R", (), {"input_tokens": int(len(text) / per)})()
+
+
+def test_count_tokens_flags_a_ratio_that_under_counts() -> None:
+    fake = type("Client", (), {})()
+    fake.messages = _Tokens()
+    rows = cli.count_tokens(fake, settings(), {"pack": "x" * 10_000})
+    by_model = {m: (measured, configured) for m, _, _, _, measured, configured in rows}
+    measured, configured = by_model[HAIKU]
+    assert measured == pytest.approx(2.0, abs=0.01) and configured == 2.3  # runs low
+    measured, configured = by_model[SONNET]
+    assert measured == pytest.approx(3.5, abs=0.01) and configured == 3.0  # runs high
+
+
 def test_probe_counts_tokens_per_model_and_version() -> None:
     fake = type("Client", (), {})()
     fake.messages = _Count({(HAIKU, "web_search_20260318")})
@@ -882,3 +925,17 @@ def test_probe_counts_tokens_per_model_and_version() -> None:
     refused = [(m, v) for m, v, ok, _ in rows if not ok]
     assert refused == [(HAIKU, "web_search_20260318")]
     assert all("temperature" not in k for k in fake.messages.seen)
+
+
+@pytest.mark.integration
+def test_count_tokens_command_prints_the_fix(
+    db: Conn, market: list[str], monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    fake = type("Client", (), {})()
+    fake.messages = _Tokens()
+    monkeypatch.setattr(cli, "client", lambda s: fake)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    cli.cmd_count_tokens(db, argparse.Namespace(isin=market[1], as_of=AS_OF.isoformat()))
+    out = capsys.readouterr().out
+    assert "UNDER-COUNTS" in out and "ok, runs high" in out
+    assert "TOKENS__BY_MODEL='{\"claude-haiku-5-5\": 1.9}'" in out

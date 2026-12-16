@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-16 — Haiku 5.5 token estimates, and a free calibration command
+
+- **Pricing checked:** every configured price matches Anthropic's model notes (Opus 5.5, Sonnet 5.5, Haiku 5.5 short and long context, cache writes at 1.25× and 2×, the 50% batch discount). No change.
+- **Haiku 5.5's tokenizer counts about 30% more tokens** than the 3-characters-per-token rule assumed. The pre-call estimates behind the CLAUDE.md 100K Haiku ceiling, budget holds and guidance chunking could therefore under-count. A prompt could reach the 5× long-context rate, or break the 100K rule, while the estimate said it was under.
+  - Estimates now use a per-model ratio (`settings.tokens`): 2.3 for Haiku 5.5 (3 ÷ 1.3) and 3 for the rest.
+  - Guidance transcripts split into more chunks; none are cut.
+  - The data-pack cap is unchanged; each agent's own estimate guards its model.
+- **`make council ARGS="count-tokens --isin ..."`** (free) measures characters per token on a real pack and an agent prompt with the API's token counter. It flags any ratio that under-counts and prints the `.env` line to fix it.
+- **Tests:** 3 new; a Haiku prompt the old ratio would have sent is now refused before the call.
+
 ## 2026-12-15 — Fix: a verdict counted on two evaluation dates; measured run times
 
 - **Bug, forward evaluation:** a verdict made on one month's decision day was still under 31 days old at the next and counted again. It repeated the same C on two dates, which inflated the sample and overstated the IC t-statistics of the primary test. On a full-size run, 840 verdicts made 1,251 observations. Now a verdict counts only if it was issued after the previous evaluation's decision close, so 840 verdicts make 840 observations. There is a regression test, and `make bench` asserts it on every run.

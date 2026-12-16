@@ -120,3 +120,13 @@ Paste the table here. If a model refuses a version, set it in `COUNCIL__WEB_TOOL
 - **Citations:** web search always returns citations, and the API refuses citations together with `output_config.format`. When that happens, the runner switches to split mode: research with the tools, then a formatting call with the schema and only `calc`.
 - **Server-side fallback:** not offered on Haiku 5.5 or on the Batches API.
 - **PDF size:** `max_content_tokens` doesn't cap PDFs. A large fetched PDF could push a Haiku prompt towards 100K tokens. The pre-call estimate guards the request, not the fetched result.
+- **Haiku 5.5's tokenizer:** per Anthropic's model notes (read 16 Dec 2026), it counts the same text as about 30% more tokens than Haiku 4.5. Above 100K prompt tokens Haiku costs 5× ($0.50 / $2.50 per million instead of $0.10 / $0.50).
+  - The pre-call estimates (the CLAUDE.md 100K ceiling, budget holds, guidance chunking) used 3 characters per token for every model.
+  - Haiku now uses 3 ÷ 1.3 ≈ 2.3 (`TOKENS__BY_MODEL`), so its estimates run high again. Long transcripts split into more chunks; none are cut.
+  - Replace the guess with a measurement on your first day; it's free:
+
+    ```bash
+    make council ARGS="count-tokens --isin INE002A01018"
+    ```
+
+    It prints each model's measured ratio and flags any configured ratio that under-counts, with the `.env` line to fix it.

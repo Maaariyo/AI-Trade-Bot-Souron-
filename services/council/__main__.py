@@ -23,7 +23,7 @@ from psycopg.rows import TupleRow
 
 from services.config import Settings, get_settings
 from services.council import eval as evaluation
-from services.council.agent import COUNCIL, MessagesAPI, run_council
+from services.council.agent import COUNCIL, MessagesAPI, prompt_text, run_council
 from services.council.datapack import build_pack
 from services.council.orchestrator import run_full
 from services.council.schemas import AGENT_NAMES, DISCLAIMER, AgentId
@@ -248,6 +248,57 @@ def cmd_probe(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None
     )
 
 
+def count_tokens(
+    api: Any, settings: Settings, texts: dict[str, str]
+) -> list[tuple[str, str, int, int, float, float]]:
+    """(model, text, chars, tokens, measured chars per token, configured ratio), counted
+    by the API's free token counter for each council model."""
+    out: list[tuple[str, str, int, int, float, float]] = []
+    models = list(dict.fromkeys(settings.models.id(t) for t in ("haiku", "sonnet", "opus")))
+    for model in models:
+        for label, text in texts.items():
+            r = api.messages.count_tokens(model=model, messages=[{"role": "user", "content": text}])
+            tokens = int(r.input_tokens)
+            out.append(
+                (
+                    model,
+                    label,
+                    len(text),
+                    tokens,
+                    len(text) / max(tokens, 1),
+                    settings.tokens.for_model(model),
+                )
+            )
+    return out
+
+
+def cmd_count_tokens(conn: psycopg.Connection[TupleRow], a: argparse.Namespace) -> None:
+    """Measure characters per token on a real data pack and a real agent prompt, for free,
+    and say whether the configured estimate runs high (safe) or low."""
+    settings = get_settings()
+    as_of = date.fromisoformat(a.as_of) if a.as_of else ist_date(_now())
+    pack = build_pack(conn, a.isin.strip().upper(), as_of)
+    texts = {
+        "data pack (JSON)": f'<data_pack sha256="{pack.sha256}">\n{pack.text}\n</data_pack>',
+        "agent prompt (prose)": prompt_text("news_catalyst"),
+    }
+    rows = count_tokens(client(settings), settings, texts)
+    worst: dict[str, float] = {}
+    for model, label, chars, tokens, measured, configured in rows:
+        flag = "ok, runs high" if configured <= measured else "UNDER-COUNTS"
+        print(
+            f"{model:20} {label:22} {chars:>8,} chars {tokens:>7,} tokens  "
+            f"{measured:4.2f} chars/token (configured {configured:.2f}: {flag})"
+        )
+        worst[model] = min(worst.get(model, measured), measured)
+    low = {m: round(v * 0.95, 2) for m, v in worst.items() if settings.tokens.for_model(m) > v}
+    if low:
+        print("\nSet a lower ratio so estimates run high again, e.g. in .env:")
+        print(f"TOKENS__BY_MODEL='{json.dumps(low)}'")
+    else:
+        print("\nEvery configured ratio is at or below the measured one: estimates run high.")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="make council",
@@ -292,6 +343,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="send a tiny real request per pair (a fraction of a cent each)",
     )
     s.set_defaults(fn=cmd_probe)
+    s = sub.add_parser("count-tokens", help="measure characters per token on a real pack (free)")
+    s.add_argument("--isin", required=True)
+    s.add_argument("--as-of")
+    s.set_defaults(fn=cmd_count_tokens)
     a = p.parse_args(argv)
     settings = get_settings()
     with connect(settings.database_url) as conn:

@@ -70,7 +70,6 @@ from services.llm.costs import BudgetExceeded, Hold, Usage, cost_usd, record_usa
 from services.llm.costs import reserve as hold_budget
 
 AGENTS_DIR = Path(__file__).parent / "agents"
-CHARS_PER_TOKEN = 3
 SEARCH_RESULT_TOKENS = 4_000  # worst-case allowance per search for the budget estimate
 MAX_DOMAINS = 64
 MAX_PDF_CHARS = 2_000_000
@@ -420,13 +419,14 @@ class _Agent:
         """Worst case: the whole prompt uncached except the data pack, which is written
         to the cache (the dearer case), every search and fetch used, max_tokens out."""
         council = self.ctx.settings.council
+        cpt = self.ctx.settings.tokens.for_model(self.model)
         chars = sum(
             len(json.dumps(jsonable(params[k]), ensure_ascii=False))
             for k in ("system", "messages", "tools", "output_config")
             if k in params
         )
         cached = sum(
-            len(str(b.get("text", ""))) // CHARS_PER_TOKEN
+            int(len(str(b.get("text", ""))) / cpt)
             for m in jsonable(params["messages"])
             if isinstance(m.get("content"), list)
             for b in m["content"]
@@ -439,7 +439,7 @@ class _Agent:
             t.get("max_uses", 0) for t in params.get("tools", []) if t.get("name") == "web_fetch"
         )
         tokens = (
-            chars // CHARS_PER_TOKEN
+            int(chars / cpt)
             + n_search * SEARCH_RESULT_TOKENS
             + n_fetch * council.fetch_max_content_tokens
         )

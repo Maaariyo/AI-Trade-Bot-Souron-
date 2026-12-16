@@ -31,7 +31,6 @@ PURPOSE = "guidance_extraction"
 MAX_TOKENS = 16_000
 # Haiku 5.5 doubles in price above 100K prompt tokens; stay well under it.
 MAX_PROMPT_TOKENS = 80_000
-CHARS_PER_TOKEN = 3  # deliberately low, so estimates run high
 
 Metric = Literal[
     "REVENUE",
@@ -193,7 +192,8 @@ def plan_requests(
 ) -> list[PlannedRequest]:
     system = prompt_text()
     model = settings.models.haiku
-    budget_chars = (MAX_PROMPT_TOKENS - len(system) // CHARS_PER_TOKEN - 500) * CHARS_PER_TOKEN
+    cpt = settings.tokens.for_model(model)
+    budget_chars = int((MAX_PROMPT_TOKENS - len(system) / cpt - 500) * cpt)
     planned: list[PlannedRequest] = []
     for doc in docs:
         pages = [
@@ -223,7 +223,7 @@ def plan_requests(
             )
             body = "\n".join(f'<page n="{n}">\n{text}\n</page>' for n, text in chunk)
             user = header + body
-            est_input = (len(system) + len(user)) // CHARS_PER_TOKEN
+            est_input = int((len(system) + len(user)) / cpt)
             estimate = cost_usd(
                 settings, model, Usage(input_tokens=est_input, output_tokens=MAX_TOKENS), batch=True
             )

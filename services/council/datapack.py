@@ -47,7 +47,9 @@ from services.mgmt_guidance.review import USABLE
 
 PACK_VERSION = 2  # v2 (Phase 4): peers, industry, base rates, indices, calendar, FCF
 MAX_PACK_TOKENS = 60_000
-CHARS_PER_TOKEN = 3  # deliberately low, so the estimate runs high
+# The pack cap is in 3-characters-per-token units, shared by every model. Each agent's own
+# pre-call estimate (settings.tokens, about 2.3 for Haiku 5.5) guards its model's ceiling.
+CHARS_PER_TOKEN = 3
 PAISE_PER_CRORE = 1_000_000_000
 ANNUAL_YEARS = 5
 QUARTERS = 8

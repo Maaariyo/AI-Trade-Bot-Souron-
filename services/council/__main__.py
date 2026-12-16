@@ -49,7 +49,9 @@ def client(settings: Settings) -> anthropic.Anthropic:
     key = settings.anthropic_api_key
     if key is None or not key.get_secret_value().strip():
         sys.exit("ANTHROPIC_API_KEY is not set in .env; council runs call the Claude API.")
-    return anthropic.Anthropic(api_key=key.get_secret_value().strip())
+    return anthropic.Anthropic(
+        api_key=key.get_secret_value().strip(), max_retries=settings.council.api_max_retries
+    )
 
 
 def _as_of(a: argparse.Namespace) -> date:

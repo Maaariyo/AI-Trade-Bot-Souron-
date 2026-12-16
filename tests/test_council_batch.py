@@ -473,3 +473,80 @@ def test_settled_orphan_records_what_it_billed(db: Conn) -> None:
         "SELECT purpose, request_ref, batch FROM llm_usage WHERE purpose = 'council:orphan'"
     ).fetchone()
     assert row == ("council:orphan", "run9-verifier-r1-1-c1", True)
+
+
+def _park_one(gw: BatchGateway, ref: str) -> tuple[threading.Thread, list[BaseException]]:
+    """Send one batched call from a thread; returns the thread and what it raised."""
+    raised: list[BaseException] = []
+
+    def one() -> None:
+        try:
+            gw.send(call_params(1), batch=True, ref=ref)
+        except BaseException as e:
+            raised.append(e)
+
+    t = threading.Thread(target=one, daemon=True)
+    t.start()
+    return t, raised
+
+
+def _wait_for(cond: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if cond():
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+@pytest.mark.integration
+def test_close_holds_batches_still_in_flight(db: Conn) -> None:
+    """A batch still running when the gateway closes may yet bill. Its calls go back to
+    the standard API, so their own holds are released; a hold for the batch keeps its
+    estimate counting until reconcile settles it."""
+    ref = "run1-deep_reasoner-r1-1"
+    db.execute(
+        "INSERT INTO llm_holds (ref, estimate_usd, expires_at) VALUES (%s, 0.42, %s)",
+        (ref, NOW + timedelta(hours=25)),
+    )
+    api = StatelessAPI(echo, FakeBatches(hold=True))
+    gw = gateway(api, settings(), db)
+    t, raised = _park_one(gw, ref)
+    _wait_for(lambda: len(api.batches.created) == 1 and bool(gw._inflight))
+    gw.close()
+    t.join(5)
+    assert len(raised) == 1 and isinstance(raised[0], ResendStandard)
+    held = db.execute(
+        "SELECT ref, estimate_usd, batch_id FROM llm_holds WHERE ref LIKE 'batch:%%'"
+    ).fetchall()
+    assert held == [("batch:msgbatch_0001", Decimal("0.420000"), "msgbatch_0001")]
+    status = db.execute("SELECT status FROM council_batches WHERE id = 'msgbatch_0001'")
+    assert status.fetchone() == ("submitted",)  # left for reconcile_orphans
+
+
+@pytest.mark.integration
+def test_giving_up_on_an_unrecorded_batch_still_holds_and_records_it(db: Conn) -> None:
+    """If a batch's bookkeeping failed at submit, giving up on it writes its
+    council_batches row from its calls' holds, and holds that estimate, so reconcile can
+    still find and settle it."""
+    ref = "run1-news_catalyst-r1-1"
+    db.execute(
+        "INSERT INTO llm_holds (ref, estimate_usd, expires_at) VALUES (%s, 0.25, %s)",
+        (ref, NOW + timedelta(hours=25)),
+    )
+    api = StatelessAPI(echo, FakeBatches(hold=True))
+    gw = BatchGateway(api, settings(), deadline=NOW + timedelta(hours=6), conn=db, now=lambda: NOW)
+    gw._record_submitted = lambda b: None  # type: ignore[method-assign]  # its insert failed
+    gw.start()
+    t, raised = _park_one(gw, ref)
+    _wait_for(lambda: bool(gw._inflight))
+    assert db.execute("SELECT count(*) FROM council_batches").fetchone() == (0,)
+    gw._give_up(gw._inflight["msgbatch_0001"], "test")
+    t.join(5)
+    gw.close()
+    assert len(raised) == 1 and isinstance(raised[0], ResendStandard)
+    row = db.execute(
+        "SELECT status, estimate_usd FROM council_batches WHERE id = 'msgbatch_0001'"
+    ).fetchone()
+    assert row == ("submitted", Decimal("0.250000"))
+    held = db.execute("SELECT estimate_usd FROM llm_holds WHERE batch_id = 'msgbatch_0001'")
+    assert held.fetchall() == [(Decimal("0.250000"),)]

@@ -201,6 +201,9 @@ class CouncilConfig(BaseModel):
     # numbers against them, so fetch runs without dynamic filtering.
     fetch_direct: bool = True
     # Server-side refusal fallback (not on Haiku 5.5, and not on the Batches API).
+    # The SDK's automatic retries per call. A timed-out call may have been billed once per
+    # attempt, so a timeout is booked at (1 + api_max_retries) x its estimate.
+    api_max_retries: int = Field(default=2, ge=0, le=5)
     fallback_models: list[str] = ["claude-opus-5-5", "claude-sonnet-5-5"]
     fallback_beta: str = "server-side-fallback-2026-07-01"
     max_tokens: int = Field(default=16_000, gt=0)

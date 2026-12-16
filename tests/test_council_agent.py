@@ -492,6 +492,45 @@ def test_haiku_estimates_use_its_own_tokenizer_ratio(db: Conn, market: list[str]
     assert len(api.requests) == 1  # the old ratio would have sent it
 
 
+def _timeout() -> anthropic.APITimeoutError:
+    return anthropic.APITimeoutError(
+        request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    )
+
+
+@pytest.mark.integration
+def test_unpriced_served_model_is_recorded_not_crashed(db: Conn, market: list[str]) -> None:
+    """A dated snapshot ID, or a model with no price, must not crash the agent or drop
+    the billed call from the ledger."""
+    council, _ = run(db, market[1], [msg([text(PLAIN_VALID)], model="claude-mystery-9")])
+    [r] = council.results
+    assert r.status == "VALID" and r.models_served == ["claude-mystery-9"]
+    row = db.execute("SELECT model_served, cost_usd FROM llm_usage").fetchone()
+    assert row is not None and row[0] == "claude-mystery-9" and row[1] > 0
+    assert db.execute("SELECT count(*) FROM llm_holds").fetchone() == (0,)
+
+
+@pytest.mark.integration
+def test_a_timeout_is_booked_at_its_worst_case(db: Conn, market: list[str]) -> None:
+    """A timed-out call may have been billed once per SDK attempt and returned no usage:
+    it is booked at (1 + retries) x its estimate, so the caps count it."""
+    booked: dict[int, Decimal] = {}
+    for retries in (0, 2):
+        s = settings(council={"api_max_retries": retries})
+        council, _ = run(db, market[1], [_timeout()], s)
+        [r] = council.results
+        assert r.status == "FAILED" and "connection error" in r.errors[0]
+        row = db.execute(  # llm_usage is append-only: read the newest row
+            "SELECT purpose, cost_usd FROM llm_usage WHERE purpose LIKE '%%:unconfirmed' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert row is not None and row[0] == "council:management_governance:unconfirmed"
+        booked[retries] = row[1]
+        assert r.cost_usd == row[1]
+    assert booked[0] > 0 and booked[2] == booked[0] * 3
+    assert db.execute("SELECT count(*) FROM llm_holds").fetchone() == (0,)
+
+
 @pytest.mark.integration
 def test_call_cap_per_agent(db: Conn, market: list[str]) -> None:
     s = settings(council={"max_calls_per_agent": 2})

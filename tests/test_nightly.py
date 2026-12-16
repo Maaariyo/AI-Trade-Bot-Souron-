@@ -339,3 +339,42 @@ def test_audit_views_cover_a_run(db: Conn, market: list[str]) -> None:
     assert dump is not None and dump["pack"]["sha256"] == run.pack.sha256
     assert len(dump["calls"]) == audit.calls and dump["outcome"]["status"] == "completed"
     assert run_audit(db, 999_999) is None and export(db, 999_999) is None
+
+
+@pytest.mark.integration
+def test_a_request_that_cannot_start_is_failed_not_stuck(
+    db: Conn, schema_url: str, market: list[str]
+) -> None:
+    """If the run's connection fails right after the claim, the request is marked failed
+    at once; left 'running', the one-open-request rule would refuse every re-run."""
+    rid = q.enqueue(db, market[1], source="ui")
+
+    def no_connection() -> Conn:
+        raise psycopg.OperationalError("database restarting")
+
+    [res] = q.run_queue(
+        db, settings(), now=lambda: NOW, api=StatelessAPI(), connect_run=no_connection
+    )
+    assert (res.request_id, res.status) == (rid, "failed")
+    row = db.execute("SELECT status, detail FROM council_requests WHERE id = %s", (rid,)).fetchone()
+    assert row is not None and row[0] == "failed" and "could not start" in row[1]
+    assert q.enqueue(db, market[1], source="ui") > rid  # re-runs are accepted again
+
+
+@pytest.mark.integration
+def test_stale_on_demand_requests_clear_every_tick(db: Conn, market: list[str]) -> None:
+    """On-demand requests 'running' for over 2 hours are cleared by the queue job itself,
+    not only at a worker restart. Nightly requests are left alone: they run until 06:00."""
+    ui = q.enqueue(db, market[0], source="ui")
+    q.claim(db, now=NOW - timedelta(hours=2, minutes=5))
+    db.execute(
+        "INSERT INTO council_requests (isin, source, status, started_at) "
+        "VALUES (%s, 'nightly', 'running', %s)",
+        (market[1], NOW - timedelta(hours=5)),
+    )
+    fresh = q.enqueue(db, market[2], source="cli")
+    q.claim(db, now=NOW - timedelta(minutes=30))
+    assert q.run_queue(db, settings(), now=lambda: NOW, api=None, connect_run=lambda: db) == []
+    status: dict[int, str] = dict(db.execute("SELECT id, status FROM council_requests").fetchall())
+    assert status[ui] == "failed" and status[fresh] == "running"
+    assert sorted(status.values()) == ["failed", "running", "running"]

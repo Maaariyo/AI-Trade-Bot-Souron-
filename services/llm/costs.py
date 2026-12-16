@@ -14,6 +14,7 @@ lock, so runs in other threads and processes see each other's in-flight spend: f
 parallel council runs can't each pass the daily cap on their own.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -23,6 +24,8 @@ from psycopg.rows import TupleRow
 
 from services.config import Settings
 from services.money import IST
+
+log = logging.getLogger(__name__)
 
 MILLION = Decimal(1_000_000)
 BUDGET_LOCK = 7_301_7007  # serialises check-and-hold across sessions
@@ -221,6 +224,23 @@ def release(conn: psycopg.Connection[TupleRow], hold: Hold) -> None:
     conn.execute("DELETE FROM llm_holds WHERE id = %s", (hold.id,))
 
 
+def priced_model(settings: Settings, *models: str | None) -> str:
+    """The model to price a billed call by: the first candidate with a configured price,
+    matching a dated snapshot ID ("claude-sonnet-5-5-20261201") to its base model; else
+    the dearest configured model. Recording a billed call must never fail for want of a
+    price, or its spend would vanish from the caps."""
+    prices = settings.pricing.models
+    for m in models:
+        if not m:
+            continue
+        if m in prices:
+            return m
+        prefix = [base for base in prices if m.startswith(base + "-")]
+        if prefix:
+            return max(prefix, key=len)
+    return max(prices, key=lambda k: (prices[k].output, prices[k].input))
+
+
 def record_usage(
     conn: psycopg.Connection[TupleRow],
     settings: Settings,
@@ -233,7 +253,12 @@ def record_usage(
     batch: bool,
     at: datetime,
 ) -> Decimal:
-    cost = cost_usd(settings, model_served or model_requested, usage, batch=batch)
+    model = priced_model(settings, model_served, model_requested)
+    if model != (model_served or model_requested):
+        log.warning(
+            "no price for %s (requested %s); priced as %s", model_served, model_requested, model
+        )
+    cost = cost_usd(settings, model, usage, batch=batch)
     conn.execute(
         """
         INSERT INTO llm_usage (at, purpose, request_ref, model_requested, model_served, batch,
@@ -258,3 +283,27 @@ def record_usage(
         ),
     )
     return cost
+
+
+def record_unconfirmed(
+    conn: psycopg.Connection[TupleRow],
+    *,
+    purpose: str,
+    request_ref: str,
+    model_requested: str,
+    cost: Decimal,
+    batch: bool,
+    at: datetime,
+) -> None:
+    """Book a call that may have been billed but returned no usage (a timeout or a lost
+    connection) at its worst-case estimate, so the caps count it. The row has no tokens
+    and its purpose ends in ":unconfirmed"; it is never revised (llm_usage is append-only),
+    so the caps err on the side of spending less."""
+    conn.execute(
+        """
+        INSERT INTO llm_usage (at, purpose, request_ref, model_requested, model_served, batch,
+            cost_usd)
+        VALUES (%s, %s, %s, %s, NULL, %s, %s)
+        """,
+        (at, f"{purpose}:unconfirmed", request_ref, model_requested, batch, cost),
+    )

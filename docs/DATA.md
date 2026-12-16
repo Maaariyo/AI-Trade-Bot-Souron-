@@ -159,6 +159,7 @@ make council ARGS="pack --isin INE002A01018"                  # free: pack hash,
 make council ARGS="pack --isin INE002A01018 --json"           # the whole pack
 make council ARGS="ir-domain --isin INE002A01018 --domain ir.example.com"   # add the IR site to the allowlist
 make council ARGS="probe-tools"                               # once: which web tool versions each model accepts
+make council ARGS="count-tokens --isin INE002A01018"          # once, free: check the token estimates per model
 make council ISIN=INE002A01018                                # one paid full council: Rounds 1-3, verifier, verdict, Chair
 make council ARGS="run --isin INE002A01018 --max-round 1"     # Round 1, verifier and verdict only (cheaper)
 make council ARGS="run --isin INE002A01018 --profile mine"    # analyst weights from a saved Weights Studio profile

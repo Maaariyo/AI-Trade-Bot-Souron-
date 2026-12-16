@@ -80,6 +80,20 @@ class PricingConfig(BaseModel):
     }
 
 
+class TokenEstimateConfig(BaseModel):
+    """Characters per token for pre-call estimates (prompt ceilings and budget holds). The
+    ratio is set low, so estimates run high. Claude Haiku 5.5's tokenizer counts the same
+    text as about 30% more tokens than Haiku 4.5's, so its ratio is 3 / 1.3. Replace a
+    guess with the measured ratio from `make council ARGS="count-tokens --isin ..."`
+    (free), e.g. TOKENS__BY_MODEL='{"claude-haiku-5-5": 2.2}'."""
+
+    default: float = Field(default=3.0, gt=0.5, le=8)
+    by_model: dict[str, float] = {"claude-haiku-5-5": 2.3}
+
+    def for_model(self, model: str) -> float:
+        return float(self.by_model.get(model, self.default))
+
+
 Tier = Literal["opus", "sonnet", "haiku"]
 Setup = Literal["premium", "standard", "lean"]
 COUNCIL_AGENTS = (
@@ -336,6 +350,7 @@ class Settings(BaseSettings):
     nightly: NightlyConfig = NightlyConfig()
     track_record: TrackRecordConfig = TrackRecordConfig()
     pricing: PricingConfig = PricingConfig()
+    tokens: TokenEstimateConfig = TokenEstimateConfig()
     council: CouncilConfig = CouncilConfig()
     news_feeds: list[str] = []
 

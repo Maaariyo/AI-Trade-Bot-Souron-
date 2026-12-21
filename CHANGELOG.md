@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-21 — Daily database backups, restore check and staleness alert
+
+There was no backup of any kind. The track record needs about 24 months of data and the audit trail can't be recreated, and both lived in one Postgres volume.
+
+- **Compose service `backup`** (`postgres:16-alpine`, so `pg_dump` matches the server): runs `db/backup/backup.sh` daily at 07:15 IST.
+  - Writes a custom-format dump to `./backups`, reads it back with `pg_restore --list` before it counts, and writes a `job_runs` row.
+  - Keeps 14 dailies and 24 monthlies.
+- **`make backup`**, **`make restore-check FILE=...`** and **`make restore FILE=... CONFIRM=yes`**:
+  - `restore-check` restores into a throwaway database, compares row counts with the live one, and drops it.
+  - `restore` stops the services, recreates the database, runs migrate to re-apply grants, and restarts them. It refuses without `CONFIRM=yes`.
+- **"Backups stopped" alert:** the worker checks at 09:05 IST and alerts when no backup has succeeded for 36 hours, with the last failure's reason.
+- **Checked for real:**
+  - The cron entrypoint ran in the actual `postgres:16-alpine` image and wrote a verified dump.
+  - pytest runs all three scripts against Postgres. A restore brings rows back with the audit tables still append-only; rotation, failure handling and the alert are covered.
+- **Client tools must match the server's major version.** CI's first run caught it: `pg_dump` 17 writes a `transaction_timeout` setting that Postgres 16 rejects on restore. The scripts run in the matching image via `make`, and their tests skip where the host's tools differ, as on CI runners.
+- **Flag:** `./backups` is on the same disk as the database. Copy it off the machine.
+
 ## 2026-12-16 — Money-path fixes from an independent review
 
 An independent review of the code that spends money (budget caps, holds, the batch gateway, the agent loop, the queue) found five bugs. Each let real spend escape the caps or block re-runs. None had cost anything: there have been no live runs.

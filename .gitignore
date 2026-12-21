@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Database backups (db/backup/backup.sh)
+backups/
+
 # Python
 .venv/
 __pycache__/

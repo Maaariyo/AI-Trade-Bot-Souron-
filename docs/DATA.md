@@ -208,6 +208,24 @@ Neither calls an LLM. `/track-record` shows both. The Stock Council page's Analo
 - **Status history:** the backtest's gates use `security_status_history`, so keep the weekly security master import and surveillance lists running.
 - **Run time:** the backtest computes one full screen per month, about 10 s each on a full-size synthetic universe. 12 months take about 2 minutes and the default 60 about 10–20. `make bench` times it on your own server in a throwaway schema.
 
+## 11. Backups and restore
+
+The track record needs about 24 months of verdicts and outcomes, and the audit trail can't be recreated. Both live in one Postgres volume, so back it up.
+
+- **Daily:** the compose service `backup` runs `db/backup/backup.sh` at 07:15 IST (`BACKUP_CRON`, in UTC: `45 1 * * *`), after the nightly run. It writes `pg_dump` custom-format files to `./backups` (`BACKUP_DIR`).
+- **Verified:** each dump is read back with `pg_restore --list` before it counts. A file still being written ends in `.part` and is never kept.
+- **Kept:** dailies for 14 days (`BACKUP_KEEP_DAYS`), and the one taken on the 1st of each month for 24 months (`BACKUP_KEEP_MONTHS`). Set 60 if you need the 5-year retention SPEC section 14 asks for once anyone else sees a verdict.
+- **Watched:** every run writes a `job_runs` row. The worker checks at 09:05 IST and raises a "Backups stopped" alert on the dashboard when none has succeeded for 36 hours (`BACKUP_STALE_HOURS`), saying why the last attempt failed.
+- **Off this machine:** `./backups` is on the same disk as the database, which protects against a bad command or corruption, not a dead disk. Copy the folder somewhere else on a schedule (another disk, or a cloud drive with `rclone` or its sync app).
+
+```bash
+make backup                                            # one backup now
+make restore-check FILE=backups/nivesh-20261221T014500Z.dump   # restores it into a throwaway database, compares row counts, drops it
+make restore FILE=backups/nivesh-20261221T014500Z.dump CONFIRM=yes   # replaces the live database: everything since is lost
+```
+
+Run these through `make`, which uses the backup service's `postgres:16-alpine` image. Client tools of another major version can write dumps this server won't restore: `pg_dump` 17, for one, emits a `transaction_timeout` setting that Postgres 16 rejects. A backup you've never restored isn't a backup: run `make restore-check` on the newest file once a month. `make restore` stops the api, worker and web, recreates the database from the file, runs migrate (which re-applies the roles' grants), and starts them again.
+
 ## Phase 1 done-when: status
 
 | Item | Status |

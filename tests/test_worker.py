@@ -83,3 +83,10 @@ def test_tracked_jobs_record_failures(monkeypatch: pytest.MonkeyPatch) -> None:
         ("start", "track_record"),
         ("succeeded", "track_record_runs 3"),
     ]
+
+
+def test_backup_check_runs_daily_after_the_backup() -> None:
+    """The backup service dumps at 07:15 IST; the worker checks at 09:05 IST."""
+    job = build_scheduler().get_job("backup-check")
+    assert job is not None
+    assert "hour='9'" in str(job.trigger) and "minute='5'" in str(job.trigger)

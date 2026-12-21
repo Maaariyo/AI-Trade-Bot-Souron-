@@ -27,8 +27,9 @@ This creates `.env` from `.env.example` if it is missing, then starts four servi
 | --- | --- | --- |
 | web | http://localhost:3000 | Next.js UI. The dashboard shows alerts, Nifty 50 and 500, the sector heatmap, today's verdicts, watchlist changes and system status |
 | api | http://localhost:8000/health | FastAPI |
-| worker | — | APScheduler: heartbeat, prices, the 23:15 IST nightly council, the re-run queue, the 07:30 IST track record, the Saturday backtest |
+| worker | — | APScheduler: heartbeat, prices, the 23:15 IST nightly council, the re-run queue, the 07:30 IST track record, the Saturday backtest, the 09:05 IST backup check |
 | db | localhost:5432 | Postgres 16 |
+| backup | — | Daily verified `pg_dump` at 07:15 IST into `./backups` (14 dailies, 24 monthlies). Copy that folder off this machine too |
 
 Other commands (`make help` lists them all):
 
@@ -40,7 +41,7 @@ make up      # the stack in the background, waiting until healthy
 make down    # stop the stack; the database volume is kept
 ```
 
-`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs the full council (Round 1, the verifier, Rounds 2 and 3 when needed, the verdict and the Chair) and stores a verdict the Stock Council page at `/stock/<ISIN>` shows; it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="eval --yes"` runs the Phase 4 eval on 10 fixed stocks. `make council ARGS="pack --isin ..."` builds a stock's data pack for free, and `make council ARGS="count-tokens --isin ..."` checks the token estimates per model, also free. `make nightly` runs the nightly pipeline by hand (`ARGS=--dry-run` for a free look at the list); the worker runs it on weekdays at 23:15 IST. `make backtest` runs the factor backtest and `make track-record` the forward evaluation of the council against the factor screen; neither calls an LLM. `make bench` times them on a full-size synthetic universe in a throwaway schema. `/runs`, `/audit`, `/track-record` and `/settings` (kill switch, caps, Connect Kite) are in the web app.
+`make ingest ARGS="<command> ..."` loads data; [docs/DATA.md](docs/DATA.md) lists the steps. `make screen` ranks the universe. `make council ISIN=...` runs the full council (Round 1, the verifier, Rounds 2 and 3 when needed, the verdict and the Chair) and stores a verdict the Stock Council page at `/stock/<ISIN>` shows; it needs `ANTHROPIC_API_KEY` and is budget-capped. `make council ARGS="eval --yes"` runs the Phase 4 eval on 10 fixed stocks. `make council ARGS="pack --isin ..."` builds a stock's data pack for free, and `make council ARGS="count-tokens --isin ..."` checks the token estimates per model, also free. `make nightly` runs the nightly pipeline by hand (`ARGS=--dry-run` for a free look at the list); the worker runs it on weekdays at 23:15 IST. `make backtest` runs the factor backtest and `make track-record` the forward evaluation of the council against the factor screen; neither calls an LLM. `make bench` times them on a full-size synthetic universe in a throwaway schema. `make backup` backs the database up now, `make restore-check FILE=...` proves a backup restores into a throwaway database, and `make restore FILE=... CONFIRM=yes` replaces the live database with one. `/runs`, `/audit`, `/track-record` and `/settings` (kill switch, caps, Connect Kite) are in the web app.
 
 ## Behind a TLS-intercepting proxy
 

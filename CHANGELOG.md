@@ -14,6 +14,7 @@ There was no backup of any kind. The track record needs about 24 months of data 
 - **Checked for real:**
   - The cron entrypoint ran in the actual `postgres:16-alpine` image and wrote a verified dump.
   - pytest runs all three scripts against Postgres. A restore brings rows back with the audit tables still append-only; rotation, failure handling and the alert are covered.
+- **Client tools must match the server's major version.** CI's first run caught it: `pg_dump` 17 writes a `transaction_timeout` setting that Postgres 16 rejects on restore. The scripts run in the matching image via `make`, and their tests skip where the host's tools differ, as on CI runners.
 - **Flag:** `./backups` is on the same disk as the database. Copy it off the machine.
 
 ## 2026-12-16 — Money-path fixes from an independent review

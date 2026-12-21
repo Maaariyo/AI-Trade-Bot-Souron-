@@ -24,6 +24,28 @@ TOOLS = all(shutil.which(t) for t in ("pg_dump", "pg_restore", "psql"))
 needs_tools = pytest.mark.skipif(not TOOLS, reason="pg_dump, pg_restore and psql are needed")
 
 
+def _client_major() -> int | None:
+    if not TOOLS:
+        return None
+    out = subprocess.run(["pg_dump", "--version"], capture_output=True, text=True).stdout
+    digits = out.split()[-1].split(".")[0]
+    return int(digits) if digits.isdigit() else None
+
+
+@pytest.fixture
+def matching_tools(pg_url: str) -> None:
+    """The scripts need client tools of the server's major version, which the backup
+    service gets from its postgres:16-alpine image. A newer pg_dump writes settings an
+    older server rejects on restore (pg_dump 17 emits transaction_timeout), so skip
+    where the host's tools differ, as on CI runners."""
+    with connect(pg_url) as conn:
+        row = conn.execute("SHOW server_version_num").fetchone()
+    server = int(row[0]) // 10000 if row else None
+    client = _client_major()
+    if client != server:
+        pytest.skip(f"pg_dump {client} does not match the server's major version {server}")
+
+
 def _run(db: Conn, status: str, finished: datetime, detail: str = "") -> None:
     db.execute(
         "INSERT INTO job_runs (job_name, started_at, finished_at, status, detail) "
@@ -88,7 +110,7 @@ def _sh(script: str, env: dict[str, str], *args: str) -> subprocess.CompletedPro
 @needs_tools
 @pytest.mark.integration
 def test_backup_writes_a_verified_dump_records_it_and_rotates(
-    db: Conn, owner_url: str, tmp_path: Path
+    db: Conn, owner_url: str, tmp_path: Path, matching_tools: None
 ) -> None:
     now_epoch = int(datetime(2026, 12, 21, tzinfo=UTC).timestamp())
     old = {
@@ -118,7 +140,7 @@ def test_backup_writes_a_verified_dump_records_it_and_rotates(
 @needs_tools
 @pytest.mark.integration
 def test_a_failed_backup_is_recorded_and_leaves_no_file(
-    db: Conn, owner_url: str, tmp_path: Path
+    db: Conn, owner_url: str, tmp_path: Path, matching_tools: None
 ) -> None:
     env = _env(owner_url, BACKUP_DIR=str(tmp_path), POSTGRES_DB="no_such_database_here")
     res = _sh("backup.sh", env)
@@ -129,7 +151,7 @@ def test_a_failed_backup_is_recorded_and_leaves_no_file(
 @needs_tools
 @pytest.mark.integration
 def test_restore_check_and_restore_bring_the_rows_back(
-    db: Conn, owner_url: str, pg_url: str, tmp_path: Path
+    db: Conn, owner_url: str, pg_url: str, tmp_path: Path, matching_tools: None
 ) -> None:
     for i in range(3):
         db.execute(

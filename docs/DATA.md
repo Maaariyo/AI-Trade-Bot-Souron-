@@ -224,7 +224,7 @@ make restore-check FILE=backups/nivesh-20261221T014500Z.dump   # restores it int
 make restore FILE=backups/nivesh-20261221T014500Z.dump CONFIRM=yes   # replaces the live database: everything since is lost
 ```
 
-A backup you've never restored isn't a backup: run `make restore-check` on the newest file once a month. `make restore` stops the api, worker and web, recreates the database from the file, runs migrate (which re-applies the roles' grants), and starts them again.
+Run these through `make`, which uses the backup service's `postgres:16-alpine` image. Client tools of another major version can write dumps this server won't restore: `pg_dump` 17, for one, emits a `transaction_timeout` setting that Postgres 16 rejects. A backup you've never restored isn't a backup: run `make restore-check` on the newest file once a month. `make restore` stops the api, worker and web, recreates the database from the file, runs migrate (which re-applies the roles' grants), and starts them again.
 
 ## Phase 1 done-when: status
 

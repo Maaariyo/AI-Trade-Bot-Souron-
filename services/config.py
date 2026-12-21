@@ -344,6 +344,8 @@ class Settings(BaseSettings):
     price_source: Literal["upstox", "kite"] = "upstox"
     mode: Literal["personal", "publish"] = "personal"
     kill_switch: bool = False
+    # The dashboard alerts when no database backup has succeeded for this long.
+    backup_stale_hours: int = Field(default=36, ge=1, le=24 * 30)
     # Host names the API answers to. Anything else gets 400, which stops DNS-rebinding
     # pages in your browser from calling the API. "api" is the compose service name the
     # web container uses. Add a name here if you reach the API by another one.

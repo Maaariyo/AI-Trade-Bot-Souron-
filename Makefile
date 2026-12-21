@@ -12,7 +12,7 @@ TEST_DATABASE_URL ?= $(DATABASE_URL)
 
 .DEFAULT_GOAL := help
 .PHONY: help deps dev up down logs db-up migrate test test-py test-role test-web lint fmt \
-        ingest guidance screen council nightly backtest track-record bench
+        ingest guidance screen council nightly backtest track-record bench backup restore-check restore
 
 help: ## List the targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -91,6 +91,18 @@ backtest: .venv ## Factor backtest and the verdict card's analog: make backtest 
 
 track-record: .venv ## Forward evaluation of the council against the factor screen
 	uv run python -m services.backtest track-record $(ARGS)
+
+backup: db-up ## Back up the database now, into ./backups (the backup service does this daily)
+	docker compose run --rm --no-deps --entrypoint sh backup /scripts/backup.sh
+
+restore-check: db-up ## Prove a backup restores into a throwaway database: make restore-check FILE=backups/nivesh-....dump
+	docker compose run --rm --no-deps -v "$(abspath $(FILE)):/restore.dump:ro" --entrypoint sh backup /scripts/restore-check.sh /restore.dump
+
+restore: db-up ## Replace the live database with a backup (destructive): make restore FILE=... CONFIRM=yes
+	docker compose stop api worker web
+	docker compose run --rm --no-deps -e CONFIRM=$(CONFIRM) -v "$(abspath $(FILE)):/restore.dump:ro" --entrypoint sh backup /scripts/restore.sh /restore.dump
+	docker compose run --rm api python -m services.migrate
+	docker compose start api worker web
 
 bench: db-up .venv ## Time the screen, backtest and track record on a full-size synthetic universe (throwaway schema)
 	uv run python scripts/bench_scale.py --url '$(DATABASE_URL)' $(ARGS)

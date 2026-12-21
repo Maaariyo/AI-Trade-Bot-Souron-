@@ -847,7 +847,7 @@ Personal use needs only the first two items. The rest apply from the day another
 - [ ] Showing calls to anyone else: SEBI RA registration (INH), a named RA signing off each call, and AI use disclosed to clients
 - [ ] Allocation advice to anyone else: SEBI IA registration (INA), or remove the allocation field
 - [ ] Placing orders: the broker's algo setup (static IP, OAuth + 2FA, algo ID), registration above 10 orders/second, and no black-box strategy offered to others without RA registration
-- [ ] An append-only audit log kept for 5 years
+- [ ] An append-only audit log kept for 5 years (the database is backed up daily, `docs/DATA.md` section 11; set `BACKUP_KEEP_MONTHS=60` and keep a copy off the machine)
 - [ ] A human approval step before any verdict leaves the app
 - [ ] News stored as summaries and links only
 - [ ] User data handled under the DPDP Act, if you add users

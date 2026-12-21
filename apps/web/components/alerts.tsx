@@ -13,6 +13,7 @@ const LABEL: Record<string, string> = {
   kite_not_connected: "Kite not connected",
   rating_flip: "Rating flips",
   no_consensus: "NO CONSENSUS",
+  backup_stale: "Backups stopped",
 };
 
 /** The dashboard's alerts, the Connect Kite banner and last night's run. Render inside

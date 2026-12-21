@@ -75,6 +75,29 @@ services:
       api:
         condition: service_healthy
 
+  # Daily database backup at 07:15 IST (01:45 UTC), after the nightly run: db/backup/backup.sh.
+  # Dumps land in BACKUP_DIR (./backups) on this machine; copy them somewhere else too.
+  backup:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nivesh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nivesh}
+      POSTGRES_DB: ${POSTGRES_DB:-nivesh}
+      PGHOST: db
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_KEEP_MONTHS: ${BACKUP_KEEP_MONTHS:-24}
+      BACKUP_CRON: ${BACKUP_CRON:-45 1 * * *}
+    volumes:
+      - ./db/backup:/scripts:ro
+      - ${BACKUP_DIR:-./backups}:/backups
+    entrypoint:
+      - sh
+      - -c
+      - echo "$${BACKUP_CRON} sh /scripts/backup.sh > /proc/1/fd/1 2>&1" | crontab - && exec crond -f -l 8
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   pgdata:
 

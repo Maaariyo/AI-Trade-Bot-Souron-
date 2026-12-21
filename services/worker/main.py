@@ -8,13 +8,14 @@ queue         every minute: on-demand council runs on the standard API (queue.py
 fundamentals  Saturdays 07:30 (Upstox)
 track_record  daily at track_record.refresh_at (07:30): forward evaluation snapshot
 backtest      Saturdays at track_record.backtest_at (08:00): factor backtest and analog
+backup check  daily 09:05: alert if no database backup succeeded within backup_stale_hours
 
 Run with: python -m services.worker.main
 """
 
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -30,6 +31,7 @@ from services.ingest.upstox_ingest import fundamentals_targets, ingest_upstox_fu
 from services.money import ist_date
 from services.worker import nightly as nightly_job
 from services.worker import queue as queue_job
+from services.worker.backup_check import check_backups
 from services.worker.prices_job import SCHEDULE_HOURS_MINUTES, run_prices
 from services.worker.runs import finish_run, start_run
 
@@ -193,6 +195,16 @@ def backtest() -> None:
     _tracked("backtest", work)
 
 
+def backup_check() -> None:
+    """Alert on the dashboard when the backup service has stopped (daily, 09:05 IST)."""
+
+    def work(conn: psycopg.Connection[TupleRow], now: datetime) -> str:
+        hours = get_settings().backup_stale_hours
+        return check_backups(conn, now=now, stale_after=timedelta(hours=hours))
+
+    _tracked("backup_check", work)
+
+
 def build_scheduler() -> BlockingScheduler:
     scheduler = BlockingScheduler(timezone=TIMEZONE)
     scheduler.add_job(
@@ -262,6 +274,16 @@ def build_scheduler() -> BlockingScheduler:
         hour=tr.backtest_at.hour,
         minute=tr.backtest_at.minute,
         id="backtest-sat",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+    scheduler.add_job(
+        backup_check,
+        "cron",
+        hour=9,
+        minute=5,
+        id="backup-check",
         max_instances=1,
         coalesce=True,
         misfire_grace_time=3600,

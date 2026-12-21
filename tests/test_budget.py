@@ -18,6 +18,9 @@ from services.llm.costs import (
     check_budget,
     cost_usd,
     effective_caps,
+    priced_model,
+    record_unconfirmed,
+    record_usage,
     release,
     reserve,
     reserved_usd,
@@ -135,3 +138,53 @@ def test_expired_holds_stop_counting(db: Conn) -> None:
 def test_reserve_needs_autocommit(schema_url: str, db: Conn) -> None:
     with connect(schema_url) as conn, pytest.raises(ValueError, match="autocommit"):
         reserve(conn, settings(), Decimal(1), now=NOW, ref="x", ttl=HOUR)
+
+
+# --- Recording a billed call never fails for want of a price ----------------------------------
+
+
+def test_priced_model_matches_snapshots_then_requested_then_dearest() -> None:
+    s = settings()
+    assert priced_model(s, "claude-haiku-5-5") == "claude-haiku-5-5"
+    assert priced_model(s, "claude-sonnet-5-5-20261201") == "claude-sonnet-5-5"
+    assert priced_model(s, "claude-mystery-9", "claude-haiku-5-5") == "claude-haiku-5-5"
+    assert priced_model(s, None, "claude-sonnet-5-5") == "claude-sonnet-5-5"
+    assert priced_model(s, "claude-mystery-9") == "claude-opus-5-5"  # the dearest
+
+
+@pytest.mark.integration
+def test_unpriced_served_model_is_still_recorded(db: Conn) -> None:
+    s = settings()
+    usage = Usage(input_tokens=1_000_000, output_tokens=100_000)
+    cost = record_usage(
+        db,
+        s,
+        purpose="t",
+        request_ref="r",
+        model_requested="claude-sonnet-5-5",
+        model_served="claude-mystery-9",
+        usage=usage,
+        batch=False,
+        at=NOW,
+    )
+    assert cost == cost_usd(s, "claude-sonnet-5-5", usage, batch=False)
+    row = db.execute("SELECT model_served, cost_usd FROM llm_usage").fetchone()
+    assert row == ("claude-mystery-9", cost)
+
+
+@pytest.mark.integration
+def test_unconfirmed_spend_counts_against_the_caps(db: Conn) -> None:
+    s = settings(budget={"per_run_usd": 5, "per_day_usd": 1, "per_month_usd": 300})
+    record_unconfirmed(
+        db,
+        purpose="council:deep_reasoner",
+        request_ref="r",
+        model_requested="claude-sonnet-5-5",
+        cost=Decimal("0.90"),
+        batch=False,
+        at=NOW,
+    )
+    row = db.execute("SELECT purpose, input_tokens, cost_usd FROM llm_usage").fetchone()
+    assert row == ("council:deep_reasoner:unconfirmed", 0, Decimal("0.900000"))
+    with pytest.raises(BudgetExceeded, match="daily cap"):
+        check_budget(db, s, Decimal("0.20"), now=NOW)
